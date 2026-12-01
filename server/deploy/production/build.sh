@@ -3,15 +3,20 @@ set -Eeuo pipefail
 
 src=$(cd -- "$(dirname -- "$0")" && pwd)
 repo=$(git -C "$src" rev-parse --show-toplevel)
+revision=$(git -C "$repo" rev-parse HEAD)
+compose=$(docker compose -f "$src/compose.yaml" config --no-env-resolution --format=json)
+runtime_image=$(jq -er '.services.api.image' <<< "$compose")
+dashboard_image=$(jq -er '.services.dashboard.image' <<< "$compose")
+label="org.opencontainers.image.revision=$revision"
 ctx=$(mktemp -d)
 trap 'rm -rf -- "$ctx"' EXIT
 mkdir -p "$ctx/upstream" "$ctx/model" "$ctx/deploy"
 git -C "$repo" archive HEAD server | tar xf - -C "$ctx/upstream"
 
 if [[ ${1:-} == projects ]]; then
-  docker buildx build --platform linux/amd64 --load -t mem0-production-runtime:2.2.1-projects-1 \
+  docker buildx build --platform linux/amd64 --load --label "$label" -t "$runtime_image" \
     -f "$src/Dockerfile.projects" "$ctx/upstream"
-  docker buildx build --platform linux/amd64 --load -t mem0-production-dashboard:2.2.1-projects-1 \
+  docker buildx build --platform linux/amd64 --load --label "$label" -t "$dashboard_image" \
     -f "$src/Dockerfile.dashboard" "$ctx/upstream"
   exit
 fi
@@ -25,7 +30,10 @@ f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193  model.onnx
 HASHES
 )
 
-docker buildx build --platform linux/amd64 --load -t mem0-production-runtime:2.2.1-projects-1 -f "$ctx/deploy/Dockerfile.runtime" "$ctx"
-docker buildx build --platform linux/amd64 --load -t mem0-production-dashboard:2.2.1-projects-1 -f "$src/Dockerfile.dashboard" "$ctx/upstream"
+docker buildx build --platform linux/amd64 --load --label "$label" -t "$runtime_image" -f "$ctx/deploy/Dockerfile.runtime" "$ctx"
+docker buildx build --platform linux/amd64 --load --label "$label" -t "$dashboard_image" -f "$src/Dockerfile.dashboard" "$ctx/upstream"
+if [[ ${1:-} == apps ]]; then
+  exit
+fi
 docker buildx build --platform linux/amd64 --load -t mem0-production-inference:llamacpp1.1.0-1 -f "$ctx/deploy/Dockerfile.inference" "$ctx/deploy"
 docker buildx build --platform linux/amd64 --load -t mem0-production-postgres:17-pgvector0.8.2-1 -f "$ctx/deploy/Dockerfile.postgres" "$ctx/deploy"
