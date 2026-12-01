@@ -1,0 +1,126 @@
+# Mem0 production runbook
+
+Mem0 is managed in **Dokploy → Mem0 → production → Mem0 Production** on `moftkhar-prod`. The dashboard is the operator console. Applications use a credential bound to one project, user, and agent.
+
+## Endpoints
+
+| Service | Address | Sign-in |
+| --- | --- | --- |
+| Official Mem0 dashboard | [mem.moftkhar.ir](https://mem.moftkhar.ir/) | `admin@mem.moftkhar.ir` and the operator password |
+| Scoped REST API | [mem.moftkhar.ir/api/v1](https://mem.moftkhar.ir/api/v1) | `Authorization: Bearer <scoped token>` |
+| Streamable HTTP MCP | [mem.moftkhar.ir/mcp](https://mem.moftkhar.ir/mcp) | Same scoped bearer token |
+
+Through your existing SSH access, retrieve the initial dashboard password into your password manager from `/opt/mem0-production/secrets/dashboard-admin.json`. This file and `/opt/mem0-production/secrets/starter.token` are readable by server root only. The starter token is scoped to `default / owner / assistant`. The dashboard password can be changed under account settings. After doing so, remove the obsolete bootstrap password file from the server and keep the new password in your password manager.
+
+## Architecture and configuration
+
+Cloudflare proxies `mem.moftkhar.ir` to Dokploy’s Traefik, which issues and renews the origin certificate. Traefik routes the dashboard to the official Next.js image, and `/api/v1`, `/mcp`, and the dashboard’s `/admin-api` requests to the gateway. The gateway speaks native Mem0 REST over a private Compose network. Mem0 uses PostgreSQL 17 and pgvector 0.8.2 for vectors and a separate PostgreSQL database for users, sessions, and request logs. History uses a SQLite database on its own Docker volume. PostgreSQL, the native API, the embedding worker and the inference worker have private network bindings and zero published host ports.
+
+The Mem0 server and dashboard use [the v2.2.1 source revision](https://github.com/mem0ai/mem0/tree/94c3fe9f238f3dbf29c9ce98643bd71eb13077cd/server). The Dockerfiles pin base image digests, the Python runtime uses a hash-locked dependency file, and the dashboard uses the upstream frozen pnpm lockfile. NumPy 2.2.6 is pinned because the server VM exposes an older x86 CPU baseline. [Mem0 self-hosted documentation](https://docs.mem0.ai/open-source/setup)
+
+| Configuration | Where it is set | Purpose |
+| --- | --- | --- |
+| `POSTGRES_PASSWORD`, `MEM0_PG_APP_PASSWORD` | `postgres.env` and `api.env` | Dedicated database credentials. The app role owns only its two databases. |
+| `JWT_SECRET`, `ADMIN_API_KEY`, `MEM0_INTERNAL_API_KEY` | `api.env` and `gateway.env` | Dashboard signing and the private gateway-to-Mem0 key |
+| `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `MEM0_DEFAULT_LLM_MODEL`, `LLAMA_API_KEY` | `api.env` and `inference.env` | Local llama.cpp 1.1.0 and Qwen3 0.6B Q8 extraction |
+| `MEM0_LOCAL_EXTRACTION`, `MEM0_LLM_MAX_TOKENS` | Optional `api.env` overrides | Schema-constrained prompt and output budget for the local extraction model |
+| `MEM0_EMBEDDING_API_KEY`, `MEM0_EMBEDDING_BASE_URL`, `MEM0_DEFAULT_EMBEDDER_MODEL`, `MEM0_EMBEDDING_DIMS` | `api.env`, `embeddings.env`, Compose | Local multilingual E5 small, 384 dimensions |
+| `DASHBOARD_URL`, `AUTH_DISABLED`, `MEM0_TELEMETRY`, `REQUEST_LOG_RETENTION_DAYS` | Compose | HTTPS origin, authentication enabled, telemetry disabled, 30 days of request logs |
+| `MEM0_SCOPE_KEYS_FILE`, `MEM0_PUBLIC_HOST` | Compose | Read-only scoped credential fingerprints and MCP host/origin validation |
+
+Secret environment files are under `/etc/dokploy/mem0-production-private`, mode `0600`. The scope store contains SHA-256 fingerprints of random 256-bit bearer tokens. Treat the dashboard as instance-wide admin access. Application credentials enforce isolation on list and search as well as read, update, and deletion by UUID. In the operator dashboard these namespaces appear with the native user ID `project~user~agent`. The upstream dashboard’s API key and provider configuration screens are read-only in this deployment. Credential issue and rotation use the server utility, and model settings use the environment.
+
+OmniRoute was evaluated over the existing Docker network. Its embedding catalog was empty for the tested credential and tested chat routes did not reliably serve structured output. Both production models run locally. Reassess with a dedicated OmniRoute model-restricted key, a successful JSON-object completion, and validated inference through Mem0 before changing the LLM settings. Changing the embedding model or dimensions requires a fresh collection and re-embedding all retained memories. [OmniRoute OpenAI compatibility](https://github.com/cheaper-inference/OmniRoute/blob/main/docs/reference/OPENAI_COMPATIBILITY.md)
+
+## Connect applications
+
+Create a dedicated token on `moftkhar-prod`. The three arguments are the project, user and agent. Capture the output in the application’s secret store.
+
+```bash
+sudo python3 /opt/mem0-production/deploy/scopes.py issue myproject alice assistant
+sudo python3 /opt/mem0-production/deploy/scopes.py list
+sudo python3 /opt/mem0-production/deploy/scopes.py revoke FULL_SHA256_FINGERPRINT
+```
+
+Issue the replacement token for the same scope before revoking the old fingerprint. The gateway reads updated scopes without restarting. Choose one credential per user or project-agent service identity to match your trust boundary.
+
+The REST API accepts JSON. `POST /memories` takes `text` and optional `infer` (default `false`, which stores the supplied text verbatim), and `POST /search` takes `query` and optional `limit`. `GET /memories` lists scoped results. `GET`, `PUT`, and `DELETE /memories/{id}` read, replace, and remove one memory. `PUT` takes `text`. Optional automatic extraction accepts up to 1,600 UTF-8 bytes per call and saves only phrases present in the input. Split larger inputs when using extraction. Python `urllib` clients should set an application User-Agent so Cloudflare admits their requests.
+
+```bash
+export MEM0_URL=https://mem.moftkhar.ir/api/v1
+curl -fsS "$MEM0_URL/memories" \
+  -H "Authorization: Bearer $MEM0_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"I prefer concise status updates.","infer":false}'
+curl -fsS "$MEM0_URL/search" \
+  -H "Authorization: Bearer $MEM0_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"query":"How should I format status updates?"}'
+```
+
+In **Open WebUI 0.6.31 or newer**, open **Admin Settings → Integrations → External Tool Servers → Add Connection**. Choose **MCP (Streamable HTTP)**, enter `https://mem.moftkhar.ir/mcp`, choose **Bearer**, enter the scoped token, and save. Enable the connection in an authorized chat and use a model with reliable tool calling. Anyone granted access to that Open WebUI connection shares its scope, so create separate connections and control their visibility when users require isolation. [Open WebUI MCP documentation](https://docs.openwebui.com/features/extensibility/mcp/)
+
+For other clients, add a **Streamable HTTP** server at the same URL with the `Authorization: Bearer <scoped token>` header. Use the client’s secret store or environment-variable support. The tools are `remember`, `list_memories`, `search_memories`, `get_memory`, `update_memory`, and `delete_memory`. Clients that support only OAuth require a separate compatible bridge. This server uses static bearer credentials and its own scoped REST paths. Clients written for the Mem0 Cloud REST contract can use the MCP endpoint or adapt their HTTP calls to this API.
+
+## Back up and restore
+
+- The systemd timer `mem0-production-backup.timer` runs nightly at 02:15 Tehran time with up to five minutes of jitter. Encrypted archives live under `/var/backups/mem0-production` and are kept for 14 days. Each archive contains both PostgreSQL dumps, a SQLite online snapshot, deployment configuration, credential fingerprints, and the service environment files. The archive excludes the decryption passphrase.
+- To run a backup on demand, use `sudo systemctl start mem0-production-backup.service`. Review `sudo journalctl -u mem0-production-backup.service -n 25` and `systemctl list-timers mem0-production-backup.timer`. A nightly schedule gives a nominal 24-hour recovery point. The databases are captured individually, so pause Mem0 writes for a coordinated recovery point before a migration.
+- A verified encrypted copy from 1 December 2026 is in `~/Library/Application Support/Mem0 Production/Backups` on the operator Mac. Its recovery key is in the Mac login Keychain as `Mem0 Production backup key` under account `moftkhar-prod`. The live key also resides in `/opt/mem0-production/secrets/backup.passphrase`. Future nightly archives stay on `moftkhar-prod` until an independent storage destination is configured.
+
+To restore, select the archive and first restore into an isolated Compose project. Decrypt into a mode `0700` directory and verify `sha256sum -c SHA256SUMS`. Provision a fresh PostgreSQL 17 instance with the matching pgvector image and bootstrap the `mem0` role and databases using the archived environments. Run `pg_restore --exit-on-error --username=postgres --dbname=mem0_app` and the same command for `mem0_vectors`, feeding each matching `.dump` via stdin. Copy `history.db` into a fresh history volume as UID/GID `10001`; keep Mem0 stopped while restoring SQLite. Restore the scoping file with mode `0640` and ownership `root:10001`, the environment files with mode `0600`, and start the pinned release against the recovered volumes. Validate admin login, memory lookup, vector search, and MCP before switching traffic.
+
+For release rollback, keep the previous Compose definition, local image tags, and a pre-release backup. Apply the previous definition in Dokploy and redeploy with volume removal disabled. When a migration is incompatible with the previous version, restore its backup onto fresh volumes and keep the current volumes available for investigation. Enable HTTPS routing only after validating the recovered stack. Rebuild the pinned images with `deploy/build.sh` if the original local copies are unavailable. Use `deploy/fetch-inference-model.sh` to retrieve and verify the pinned inference weights, then stage `qwen3.gguf` in `/opt/mem0-production/models`.
+
+## Self-hosted limits
+
+The open-source server provides the dashboard, single-admin bootstrap, REST operations, and request logging. Project, user, and agent authorization and MCP in this installation are provided by the local gateway. Mem0 Platform workspaces, hosted MCP and managed connectors, webhooks, enterprise governance, and managed high availability are outside this stack. Optional extraction uses a small local model and can miss facts, especially with Persian or long and ambiguous input. It saves only phrases present in the request. The default verbatim mode preserves multilingual input. Retrieval uses the local embedding model and Mem0’s built-in lexical fallbacks. This installation runs on one host. [Mem0 Platform overview](https://docs.mem0.ai/platform/overview)
+
+## Validation on 1 December 2026
+
+- Dashboard and authentication. The browser loaded the official sign-in screen. HTTPS login, invalid password rejection, session refresh, and access to the authenticated dashboard passed. The origin served a valid Let’s Encrypt certificate.
+- Memory lifecycle. A synthetic memory was created, listed, retrieved by ID, searched, updated, and deleted over the live REST API. Automatic extraction stored a source-supported English fact. Verbatim mode preserved the Persian test text.
+- Isolation. Tokens for a different project, user, or agent returned no results and could neither retrieve nor change a memory in the original scope. The same restriction applied through MCP.
+- API and MCP. Requests without a credential received `401`. An MCP SDK client negotiated Streamable HTTP, found all six tools, and called a tool over the public HTTPS endpoint.
+- Persistence and recovery. PostgreSQL vectors and SQLite history survived the targeted restarts. An encrypted archive restored into an isolated PostgreSQL instance and its SQLite history passed `integrity_check`.
+- Existing services. All 27 baseline containers retained their original IDs. Production web checks returned their usual responses. OmniRoute’s internal health endpoint returned `200`, while its public hostname timed out both before and after the deployment.
+
+## Dashboard projects
+
+In **Dashboard → Projects**, create a project with a generated ID, or enter an existing scoped project ID such as `default` to include the memories already stored by its scoped REST and MCP clients. Renaming changes the display name. Mem0 stores dashboard-created memories under the stable agent ID `project:<id>`. Existing scoped clients keep their original project, user, and agent boundaries. Their credentials continue to address those namespaces, and project-owned dashboard memories are visible to the dashboard admin. A deleted project can be recreated with its previous ID to recover retained memories. The permanent deletion option also removes the project's existing scoped memories. Scoped credentials can still write afterward until they are revoked.
+
+Project settings, Markdown instructions, repository selection, and sync status live in `mem0_app.dashboard_projects`. An additive, idempotent PostgreSQL migration creates that table when the API starts. The upstream Alembic revision is unchanged, so previous images can start against the same databases. Instructions are returned as Markdown through the authenticated projects API. Mem0's extraction model configuration is instance-wide.
+
+The dashboard uses the existing signed-in admin session and the same PostgreSQL, Mem0 vector store, embedding service, memory history, and UI components. GitHub's REST API supplies an immutable commit tree and blobs. Sync owns its imported memories and uses project, source path, and chunk position to reconcile updates and removals. Each Git memory carries the repository, branch, path, commit hash, blob hash, and chunk position. The project view links to the source at that commit.
+
+### GitHub credentials and sync
+
+- Enter `owner/repository`, the branch name, and one repository-relative file or directory per line. Use `.` for the whole repository. After saving, select **Sync saved repository**. Sync reads the saved settings and displays its most recent result.
+- Keep the server credential map in `/etc/dokploy/mem0-production-private/github.tokens.json`, owned by `root:10001` with mode `0640`. Use a JSON object mapping lowercase repository names to fine-grained GitHub tokens restricted to **Contents: read** for those repositories. Use an empty object for public repositories. If you replace the credential file atomically, recreate the API container to refresh its file bind mount. The encrypted backup includes this file.
+- Sync accepts UTF-8 Markdown, text, reStructuredText, AsciiDoc, JSON, YAML, and TOML. Select up to 24 documentation files, each up to 16 KiB, with up to 64 chunks across the project. Symlinks, hidden paths, common credential and build paths, binaries, and files matching known credential patterns are excluded. Review selected documentation for embedded sensitive values before importing. GitHub access or an incomplete tree stops reconciliation before vector changes. A retry reconciles any writes from an interrupted sync.
+- Saving different GitHub settings resets the displayed status. Sync the new settings to reconcile previously imported files. To remove an imported file, change the selected paths or remove the file in GitHub and sync. Project deletion offers retention or permanent removal.
+
+### Project API
+
+Use the existing dashboard admin JWT with `/admin-api` as the external prefix.
+
+| Method and path | Behavior |
+| --- | --- |
+| `GET /projects`, `POST /projects` | List projects with memory counts and create a project |
+| `GET /projects/{id}`, `PUT /projects/{id}` | Read or replace project settings and Markdown instructions |
+| `DELETE /projects/{id}?delete_memories=false` | Delete settings. Set the flag to `true` for permanent memory deletion |
+| `GET /projects/{id}/memories?offset=0`, `POST /projects/{id}/memories` | List 20 memories per page or store verbatim `{"text":"…"}` |
+| `GET`, `PUT`, `DELETE /projects/{id}/memories/{memory-id}` | Read, update with `{"text":"…"}`, or delete one project memory |
+| `POST /projects/{id}/search` | Semantic search with `{"query":"…"}` |
+| `POST /projects/{id}/sync` | Synchronize saved GitHub settings and return the recorded result |
+
+### Fork releases and rollback
+
+Production uses the `codex/mem0-projects` branch of [amirho1/mem0](https://github.com/amirho1/mem0), based on Mem0 v2.2.1. The Dokploy Git source points to `server/deploy/production/compose.yaml` on that branch. Keep auto-deploy disabled while using locally staged images.
+
+1. Run the project tests with `PYTHONPATH=server python -m unittest discover -s server/tests -p test_projects.py` in the locked runtime environment. Run `pnpm lint`, `pnpm typecheck`, and `pnpm build` from `server/dashboard`. Exercise the project flow through the dashboard using temporary project IDs.
+2. Build the dashboard and runtime with `server/deploy/production/build.sh projects` from the exact release commit. This reuses the already pinned `2.2.1-6` production runtime. Run `build.sh` without arguments to rebuild the complete pinned stack. Build a new image tag and update the Compose references for each release.
+3. Record the current Dokploy source settings, effective Compose file, and image tags. Run an encrypted pre-release backup. Stage the images and GitHub credential file, then redeploy the existing Compose service with **fresh volumes disabled**. Verify the dashboard, JWT, scoped REST, and MCP routes. Retain the old images, Compose source, and database volumes.
+4. To roll back, restore the previous source settings and Compose definition in Dokploy and redeploy with the same volumes. The project table and pre-release version's existing tables coexist. For an upstream update, rebase the fork's project changes onto the selected server release and rerun the tests and isolated upgrade. For a full rebuild, review the pinned requirements, Dockerfiles, and environment patch anchors against that release.
+
+The focused suite exercises project CRUD, Markdown persistence, legacy and cross-project memory scoping, GitHub token forwarding, file exclusion, repeated sync, and retries after a partial update.

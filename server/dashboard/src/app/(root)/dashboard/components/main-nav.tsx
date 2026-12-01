@@ -7,6 +7,7 @@ import {
   ChartLine,
   ChevronDown,
   FolderInput,
+  FolderKanban,
   GalleryVerticalEnd,
   KeyRound,
   Settings,
@@ -74,6 +75,12 @@ export function MainNav({
                     url: "/dashboard/memories",
                     icon: GalleryVerticalEnd,
                     active: pathname === "/dashboard/memories",
+                  },
+                  {
+                    title: "Projects",
+                    url: "/dashboard/projects",
+                    icon: FolderKanban,
+                    active: pathname === "/dashboard/projects",
                   },
                   {
                     title: "Entities",

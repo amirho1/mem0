@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly production Mem0 backup
+
+[Timer]
+OnCalendar=*-*-* 02:15:00 Asia/Tehran
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

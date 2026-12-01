@@ -1,0 +1,8 @@
+FROM mem0-production-runtime:2.2.1-6
+USER root
+COPY server/main.py server/schemas.py server/project_git.py server/project_schema.py /app/
+COPY server/routers/projects.py /app/routers/
+COPY server/deploy/production/gateway.py server/deploy/production/prepare_upstream.py /app/
+RUN python /app/prepare_upstream.py
+USER 10001:10001
+CMD ["sh", "-ec", "alembic upgrade head && python -m project_schema && exec uvicorn main:app --host 0.0.0.0 --port 8000 --no-access-log --no-proxy-headers"]

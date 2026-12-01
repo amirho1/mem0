@@ -1,0 +1,2 @@
+FROM pgvector/pgvector:0.8.2-pg17-bookworm@sha256:e04af45eb526378554a24ed05b37d9ea56fd623feca9adf264d4f47d875c9a93
+LABEL org.opencontainers.image.title="Mem0 pgvector base"

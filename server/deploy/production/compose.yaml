@@ -1,0 +1,175 @@
+x-service: &service
+  restart: unless-stopped
+  pull_policy: never
+  security_opt: [no-new-privileges:true]
+  logging:
+    driver: json-file
+    options: {max-size: '10m', max-file: '3'}
+
+x-app: &app
+  <<: *service
+  read_only: true
+  cap_drop: [ALL]
+  pids_limit: 96
+  tmpfs: ['/tmp:size=64m,mode=1777']
+
+x-runtime: &runtime
+  <<: *app
+  image: mem0-production-runtime:2.2.1-6
+  environment:
+    MEM0_TELEMETRY: 'false'
+
+services:
+  postgres:
+    <<: *service
+    image: mem0-production-postgres:17-pgvector0.8.2-1
+    mem_limit: 512m
+    cpus: 0.65
+    pids_limit: 110
+    shm_size: 128m
+    command: [postgres, -c, shared_buffers=96MB, -c, max_connections=35, -c, idle_in_transaction_session_timeout=60s]
+    env_file: [/etc/dokploy/mem0-production-private/postgres.env]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_INITDB_ARGS: '--auth-host=scram-sha-256 --auth-local=trust'
+    volumes:
+      - postgres:/var/lib/postgresql/data
+      - /opt/mem0-production/deploy/init-db.sh:/docker-entrypoint-initdb.d/10-mem0.sh:ro
+    networks: [data]
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -h 127.0.0.1 -U postgres -d mem0_app']
+      interval: 15s
+      timeout: 4s
+      retries: 5
+      start_period: 30s
+
+  embeddings:
+    <<: *runtime
+    mem_limit: 700m
+    cpus: 0.9
+    command: [uvicorn, embeddings:app, --host, 0.0.0.0, --port, '8000', --no-access-log, --no-proxy-headers, --limit-concurrency, '10']
+    env_file: [/etc/dokploy/mem0-production-private/embeddings.env]
+    environment:
+      TOKENIZERS_PARALLELISM: 'false'
+      OPENBLAS_NUM_THREADS: '1'
+    networks: [data]
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).close()"]
+      interval: 20s
+      timeout: 5s
+      retries: 4
+      start_period: 45s
+
+  inference:
+    <<: *app
+    image: mem0-production-inference:llamacpp1.1.0-1
+    user: '10001:10001'
+    mem_limit: 1152m
+    cpus: 1.5
+    command: [--host, 0.0.0.0, --port, '8080', --model, /models/qwen3.gguf, --alias, qwen3-0.6b,
+      --ctx-size, '4096', --parallel, '1', --threads, '2', --threads-batch, '2', --n-gpu-layers, '0',
+      --batch-size, '256', --ubatch-size, '128', --predict, '256', --jinja, --reasoning, 'off',
+      --log-disable, --no-webui]
+    env_file: [/etc/dokploy/mem0-production-private/inference.env]
+    volumes:
+      - /opt/mem0-production/models/qwen3.gguf:/models/qwen3.gguf:ro
+    networks: [data]
+    healthcheck:
+      test: [CMD, curl, -fsS, 'http://127.0.0.1:8080/health']
+      interval: 25s
+      timeout: 5s
+      retries: 4
+      start_period: 60s
+
+  api:
+    <<: *runtime
+    image: mem0-production-runtime:2.2.1-projects-1
+    mem_limit: 480m
+    cpus: 0.65
+    env_file: [/etc/dokploy/mem0-production-private/api.env]
+    environment:
+      DASHBOARD_URL: https://mem.moftkhar.ir
+      AUTH_DISABLED: 'false'
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: mem0_vectors
+      APP_DB_NAME: mem0_app
+      POSTGRES_USER: mem0
+      HISTORY_DB_PATH: /app/history/history.db
+      MEM0_DIR: /app/history/sdk
+      MEM0_DEFAULT_EMBEDDER_MODEL: multilingual-e5-small
+      MEM0_EMBEDDING_BASE_URL: http://embeddings:8000/v1
+      MEM0_EMBEDDING_DIMS: '384'
+      MEM0_GITHUB_TOKENS_FILE: /run/mem0-github/tokens.json
+      REQUEST_LOG_RETENTION_DAYS: '30'
+    volumes:
+      - history:/app/history
+      - type: bind
+        source: /etc/dokploy/mem0-production-private/github.tokens.json
+        target: /run/mem0-github/tokens.json
+        read_only: true
+        bind: {create_host_path: false}
+    networks:
+      application:
+        aliases: [mem0-native-backend]
+      data: {}
+      github-egress: {}
+    depends_on:
+      postgres: {condition: service_healthy}
+      embeddings: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/auth/setup-status', timeout=4).close()"]
+      interval: 20s
+      timeout: 6s
+      retries: 5
+      start_period: 30s
+
+  dashboard:
+    <<: *app
+    image: mem0-production-dashboard:2.2.1-projects-1
+    mem_limit: 340m
+    cpus: 0.50
+    environment:
+      API_INTERNAL_URL: http://mem0-native-backend:8000
+      DASHBOARD_URL: https://mem.moftkhar.ir
+    networks: [application, dokploy-network]
+    depends_on:
+      api: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, wget, -qO-, 'http://127.0.0.1:3000/api/health']
+      interval: 25s
+      timeout: 4s
+      retries: 4
+      start_period: 25s
+
+  gateway:
+    <<: *runtime
+    image: mem0-production-runtime:2.2.1-projects-1
+    mem_limit: 256m
+    cpus: 0.45
+    command: [uvicorn, gateway:app, --host, 0.0.0.0, --port, '8000', --no-access-log, --no-proxy-headers, --limit-concurrency, '50']
+    env_file: [/etc/dokploy/mem0-production-private/gateway.env]
+    environment:
+      MEM0_INTERNAL_URL: http://mem0-native-backend:8000
+      MEM0_SCOPE_KEYS_FILE: /run/mem0-keys/scopes.json
+      MEM0_PUBLIC_HOST: mem.moftkhar.ir
+    volumes:
+      - /opt/mem0-production/scopes:/run/mem0-keys:ro
+    networks: [application, dokploy-network]
+    depends_on:
+      api: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).close(); urllib.request.urlopen('http://mem0-native-backend:8000/auth/setup-status', timeout=2).close()"]
+      interval: 20s
+      timeout: 5s
+      retries: 4
+      start_period: 25s
+
+networks:
+  data: {internal: true}
+  application: {internal: true}
+  github-egress: {}
+  dokploy-network: {external: true}
+
+volumes:
+  postgres: {name: mem0-production-postgres-data}
+  history: {name: mem0-production-history-data}

@@ -1,0 +1,2 @@
+FROM ghcr.io/ggml-org/llama.cpp:server-v1.1.0@sha256:24ce669f7bda91e1c1ff57fe5beb0bca3e967933db288494e590c8400bd01ffb
+LABEL org.opencontainers.image.title="Mem0 local inference"

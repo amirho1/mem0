@@ -1,0 +1,16 @@
+http:
+  middlewares:
+    mem0-production-headers:
+      headers:
+        stsSeconds: 31536000
+        contentTypeNosniff: true
+        frameDeny: true
+        referrerPolicy: strict-origin-when-cross-origin
+    mem0-production-throttle:
+      rateLimit:
+        average: 20
+        burst: 70
+    mem0-production-body:
+      buffering:
+        maxRequestBodyBytes: 131072
+        memRequestBodyBytes: 131072
