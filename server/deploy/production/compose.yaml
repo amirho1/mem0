@@ -83,7 +83,7 @@ services:
 
   api:
     <<: *runtime
-    image: mem0-production-runtime:2.2.1-projects-1
+    image: mem0-production-runtime:2.2.1-projects-2
     mem_limit: 480m
     cpus: 0.65
     env_file: [/etc/dokploy/mem0-production-private/api.env]
@@ -125,7 +125,7 @@ services:
 
   dashboard:
     <<: *app
-    image: mem0-production-dashboard:2.2.1-projects-1
+    image: mem0-production-dashboard:2.2.1-projects-2
     mem_limit: 340m
     cpus: 0.50
     environment:
@@ -143,7 +143,7 @@ services:
 
   gateway:
     <<: *runtime
-    image: mem0-production-runtime:2.2.1-projects-1
+    image: mem0-production-runtime:2.2.1-projects-2
     mem_limit: 256m
     cpus: 0.45
     command: [uvicorn, gateway:app, --host, 0.0.0.0, --port, '8000', --no-access-log, --no-proxy-headers, --limit-concurrency, '50']

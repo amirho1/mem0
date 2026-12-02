@@ -27,6 +27,8 @@ import { getErrorMessage } from "@/lib/error-message";
 import { useApiQuery } from "@/hooks/use-api-query";
 import { ApiKey, ApiKeyCreateResponse } from "@/types/api";
 
+const keysReadOnly = process.env.NEXT_PUBLIC_API_KEYS_READ_ONLY === "true";
+
 export default function ApiKeysPage() {
   const [createOpen, setCreateOpen] = useState(false);
   const [newLabel, setNewLabel] = useState("");
@@ -118,6 +120,7 @@ export default function ApiKeysPage() {
         <Button
           variant="ghost"
           size="icon"
+          disabled={keysReadOnly}
           onClick={() => setKeyToRevoke(row)}
           className="size-7"
         >
@@ -133,7 +136,7 @@ export default function ApiKeysPage() {
         <h1 className="text-xl font-semibold font-fustat">API Keys</h1>
         <Dialog open={createOpen} onOpenChange={handleDialogClose}>
           <DialogTrigger asChild>
-            <Button size="sm">
+            <Button size="sm" disabled={keysReadOnly}>
               <Plus className="size-4 mr-1" /> Create Key
             </Button>
           </DialogTrigger>
@@ -203,6 +206,12 @@ export default function ApiKeysPage() {
         </Dialog>
       </div>
 
+      {keysReadOnly && keys.length > 0 && (
+        <p className="text-sm text-onSurface-default-secondary">
+          Scoped application keys are managed on the Mem0 server.
+        </p>
+      )}
+
       {keys.length >= 3 && (
         <UpgradeBanner
           id="api-keys-3"
@@ -218,7 +227,11 @@ export default function ApiKeysPage() {
       ) : keys.length === 0 ? (
         <EmptyState
           title="No API keys yet"
-          description="Create your first API key to start using the Mem0 API."
+          description={
+            keysReadOnly
+              ? "Create scoped application keys on the Mem0 server."
+              : "Create your first API key to start using the Mem0 API."
+          }
         />
       ) : (
         <Card className="border-memBorder-primary overflow-hidden">

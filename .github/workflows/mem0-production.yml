@@ -30,7 +30,7 @@ jobs:
           runtime=$(jq -er '.services.api.image' <<< "$compose")
           dashboard=$(jq -er '.services.dashboard.image' <<< "$compose")
           docker run --rm -v "$PWD/server/tests:/project-tests:ro" -e PYTHONPATH=/app --entrypoint python "$runtime" \
-            -m unittest discover -s /project-tests -p test_projects.py
+            -m unittest discover -s /project-tests -p 'test_project*.py'
           docker run --rm --entrypoint node "$dashboard" --check server.js
           git rev-parse HEAD > revision
           docker image save "$runtime" "$dashboard" | gzip -1 > images.tar.gz

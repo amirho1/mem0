@@ -62,6 +62,18 @@ In **Open WebUI 0.6.31 or newer**, open **Admin Settings → Integrations → Ex
 
 For other clients, add a **Streamable HTTP** server at the same URL with the `Authorization: Bearer <scoped token>` header. Use the client’s secret store or environment-variable support. The tools are `remember`, `list_memories`, `search_memories`, `get_memory`, `update_memory`, and `delete_memory`. Clients that support only OAuth require a separate compatible bridge. This server uses static bearer credentials and its own scoped REST paths. Clients written for the Mem0 Cloud REST contract can use the MCP endpoint or adapt their HTTP calls to this API.
 
+### Give a GPT read-only access to one project
+
+Issue a project-wide read-only key on the server with the stable ID shown in **Projects → Project settings**.
+
+```bash
+sudo python3 /opt/mem0-production/deploy/scopes.py issue PROJECT_ID owner gpt --project-read-only
+```
+
+This key can read the project's existing and synced memories, search them, and read its Markdown instructions at `GET /api/v1/project`. It cannot add, update, delete, or sync memories. Native dashboard keys remain managed separately. Revoke the scoped key by fingerprint when it is no longer needed or when removing the project.
+
+In an existing custom GPT's action editor, paste [the Mem0 OpenAPI schema](./gpt-action.openapi.json). Choose **API Key → Bearer**, paste the raw Mem0 token, and test the project and memory actions in Preview.
+
 ## Back up and restore
 
 - The systemd timer `mem0-production-backup.timer` runs nightly at 02:15 Tehran time with up to five minutes of jitter. Encrypted archives live under `/var/backups/mem0-production` and are kept for 14 days. Each archive contains both PostgreSQL dumps, a SQLite online snapshot, deployment configuration, credential fingerprints, and the service environment files. The archive excludes the decryption passphrase.

@@ -2,6 +2,7 @@ FROM node:24-alpine@sha256:da569d43a16b0fb87cfd57abdbf55e8bf7175a19683ebca4328bb
 WORKDIR /app
 ENV NEXT_TELEMETRY_DISABLED=1 \
     NEXT_PUBLIC_API_URL=/admin-api \
+    NEXT_PUBLIC_API_KEYS_READ_ONLY=true \
     NEXT_PUBLIC_INSTANCE_NAME=Mem0
 RUN corepack enable
 COPY server/dashboard/package.json server/dashboard/pnpm-lock.yaml server/dashboard/pnpm-workspace.yaml ./

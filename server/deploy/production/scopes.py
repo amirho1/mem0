@@ -19,6 +19,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     create = commands.add_parser('issue')
+    create.add_argument('--project-read-only', action='store_true')
     for key in ('project', 'user', 'agent'):
         create.add_argument(key)
     revoke = commands.add_parser('revoke')
@@ -32,7 +33,10 @@ def main():
         credentials = json.loads(KEYS.read_text()) if KEYS.exists() else {}
         if args.command == 'list':
             for fingerprint, scope in sorted(credentials.items()):
-                print(fingerprint, scope['project'], scope['user'], scope['agent'])
+                fields = [fingerprint, scope['project'], scope['user'], scope['agent']]
+                if scope.get('project_read'):
+                    fields.append('project_read')
+                print(*fields)
             return
         if args.command == 'issue':
             scope = {field: getattr(args, field) for field in ('project', 'user', 'agent')}
@@ -40,6 +44,8 @@ def main():
                 parser.error('Scope IDs must be 1–48 lowercase alphanumeric, dash, or underscore characters and start alphanumeric.')
             token = 'm0_' + secrets.token_hex(32)
             fingerprint = hashlib.sha256(token.encode()).hexdigest()
+            if args.project_read_only:
+                scope['project_read'] = True
             credentials[fingerprint] = scope
         else:
             if args.fingerprint not in credentials:

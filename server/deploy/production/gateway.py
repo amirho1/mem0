@@ -34,10 +34,11 @@ class Scope(NamedTuple):
     project: str
     user: str
     agent: str
+    project_read: bool = False
 
     @property
     def user_id(self):
-        return '~'.join(self)
+        return '~'.join((self.project, self.user, self.agent))
 
 
 MCP_SCOPE = ContextVar('mem0_scope')
@@ -54,7 +55,9 @@ def authenticate(authorization: str) -> Scope:
             record = json.loads(KEYS_FILE.read_text()).get(digest)
             if record:
                 scope = Scope(**record)
-                if all(SLUG.fullmatch(value) for value in scope):
+                if isinstance(scope.project_read, bool) and all(
+                    SLUG.fullmatch(value) for value in (scope.project, scope.user, scope.agent)
+                ):
                     return scope
         except (OSError, ValueError, TypeError) as error:
             raise HTTPException(503, 'Credential store unavailable') from error
@@ -86,11 +89,23 @@ async def native(method: str, path: str, **kwargs):
 
 def public_memory(memory: dict, scope: Scope) -> dict:
     result = {key: memory[key] for key in ('id', 'memory', 'created_at', 'updated_at', 'score', 'event') if key in memory}
-    result.update(project=scope.project, user=scope.user, agent=scope.agent)
+    result['project'] = scope.project
+    if scope.project_read:
+        source = (memory.get('metadata') or {}).get('git_source')
+        if source:
+            result['metadata'] = {'git_source': source}
+    else:
+        result.update(user=scope.user, agent=scope.agent)
     return result
 
 
+def require_write(scope: Scope) -> None:
+    if scope.project_read:
+        raise HTTPException(403, 'This project credential is read-only')
+
+
 async def save(scope: Scope, text: str, infer: bool):
+    require_write(scope)
     if infer and len(text.encode('utf-8')) > MAX_INFERENCE_BYTES:
         raise HTTPException(422, 'Automatic extraction accepts up to 1600 UTF-8 bytes per request. Split the input or use infer=false.')
     response = await native('POST', '/memories', json={
@@ -101,11 +116,22 @@ async def save(scope: Scope, text: str, infer: bool):
 
 
 async def list_scope(scope: Scope, limit: int):
+    if scope.project_read:
+        results = []
+        while len(results) < limit:
+            page = await native('GET', f'/projects/{scope.project}/memories', params={'offset': len(results)})
+            results.extend(page['results'])
+            if not page['results'] or not page['has_more']:
+                break
+        return {'results': [public_memory(item, scope) for item in results[:limit]]}
     response = await native('GET', '/memories', params={'user_id': scope.user_id, 'top_k': limit})
     return {'results': [public_memory(item, scope) for item in response['results'] if item.get('user_id') == scope.user_id]}
 
 
 async def search_scope(scope: Scope, query: str, limit: int):
+    if scope.project_read:
+        response = await native('POST', f'/projects/{scope.project}/search', json={'query': query})
+        return {'results': [public_memory(item, scope) for item in response['results'][:limit]]}
     response = await native('POST', '/search', json={
         'query': query, 'filters': {'user_id': scope.user_id}, 'top_k': limit,
     })
@@ -113,6 +139,9 @@ async def search_scope(scope: Scope, query: str, limit: int):
 
 
 async def read_scope(scope: Scope, memory_id: UUID):
+    if scope.project_read:
+        item = await native('GET', f'/projects/{scope.project}/memories/{memory_id}')
+        return public_memory(item, scope)
     item = await native('GET', f'/memories/{memory_id}')
     if not item or item.get('user_id') != scope.user_id:
         raise HTTPException(404, 'Memory not found')
@@ -120,12 +149,14 @@ async def read_scope(scope: Scope, memory_id: UUID):
 
 
 async def edit_scope(scope: Scope, memory_id: UUID, text: str):
+    require_write(scope)
     await read_scope(scope, memory_id)
     await native('PUT', f'/memories/{memory_id}', json={'text': text})
     return await read_scope(scope, memory_id)
 
 
 async def delete_scope(scope: Scope, memory_id: UUID):
+    require_write(scope)
     await read_scope(scope, memory_id)
     return await native('DELETE', f'/memories/{memory_id}')
 
@@ -203,7 +234,17 @@ async def health():
 
 @api.get('/api/v1')
 async def scope_info(scope: Scoped):
-    return scope._asdict()
+    if scope.project_read:
+        return {'project': scope.project, 'access': 'read_only'}
+    return {'project': scope.project, 'user': scope.user, 'agent': scope.agent}
+
+
+@api.get('/api/v1/project')
+async def project_details(scope: Scoped):
+    if not scope.project_read:
+        raise HTTPException(403, 'A read-only project credential is required')
+    project = await native('GET', f'/projects/{scope.project}')
+    return {key: project[key] for key in ('id', 'name', 'description', 'instructions', 'memory_count')}
 
 
 @api.post('/api/v1/memories', status_code=201)
