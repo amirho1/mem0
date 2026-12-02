@@ -1,0 +1,45 @@
+services:
+  oauth-mcp:
+    image: ${MEM0_OAUTH_IMAGE:?Set the verified local gateway image tag}
+    pull_policy: never
+    env_file:
+      - ${MEM0_BACKEND_ENV_FILE:-/etc/dokploy/mem0-production-private/gateway.env}
+      - ${MEM0_OAUTH_ENV_FILE:-/etc/dokploy/mem0-production-private/oauth-mcp.env}
+    environment:
+      MEM0_BACKEND_URL: http://mem0-native-backend:8000
+    networks:
+      mem0:
+        gw_priority: 0
+      dokploy-network:
+        gw_priority: 1
+    labels:
+      traefik.docker.network: dokploy-network
+    volumes:
+      - oauth-state:/var/lib/fastmcp
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
+      interval: 20s
+      timeout: 4s
+      retries: 3
+    restart: unless-stopped
+    read_only: true
+    tmpfs: ["/tmp:size=16m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 192m
+    cpus: 0.5
+    pids_limit: 64
+    logging:
+      driver: json-file
+      options: {max-size: 5m, max-file: "3"}
+
+networks:
+  mem0:
+    external: true
+    name: ${MEM0_PRIVATE_NETWORK:?Set the existing Mem0 application network name}
+  dokploy-network:
+    external: true
+
+volumes:
+  oauth-state:
+    name: mem0-oauth-mcp-state
