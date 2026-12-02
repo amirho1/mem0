@@ -71,7 +71,38 @@ def load_images(source, expected: set[str], revision: str) -> None:
             raise ValueError("Image revision label does not match the GitHub release commit.")
 
 
+def container(app_name: str, service: str) -> dict:
+    return json.loads(output("docker", "inspect", f"{app_name}-{service}-1"))[0]
+
+
+def verify_live_release(tag: str, revision: str, current: dict) -> bool:
+    if current["customGitBranch"] != tag or current["composeStatus"] != "done":
+        return False
+    for service in ("api", "dashboard", "gateway"):
+        data = container(current["appName"], service)
+        if (
+            data["State"].get("Health", {}).get("Status") != "healthy"
+            or (data["Config"]["Labels"] or {}).get("org.opencontainers.image.revision") != revision
+        ):
+            return False
+    checkout = Path("/etc/dokploy/compose", current["appName"], "code")
+    if output("git", "-C", str(checkout), "rev-parse", "HEAD") != revision:
+        raise RuntimeError("Dokploy checked out an unexpected revision.")
+
+    probe = Request("https://mem.moftkhar.ir/api/health", headers={"User-Agent": "Mem0-Release-Health/1.0"})
+    with urlopen(probe, timeout=10) as response:
+        if json.load(response)["status"] != "ok":
+            raise RuntimeError("The public dashboard health check failed.")
+
+    source = output("git", "-C", str(checkout), "show", f"{revision}:{COMPOSE}")
+    (ROOT / "deploy" / "compose.yaml").write_text(source + "\n")
+    print(f"Mem0 {tag} is healthy on production.", flush=True)
+    return True
+
+
 def send_release(tag: str, revision: str, current: dict) -> None:
+    if verify_live_release(tag, revision, current):
+        return
     ref = f"refs/tags/{tag}"
     branch = f"refs/heads/{BRANCH}"
     refs = {
@@ -83,7 +114,6 @@ def send_release(tag: str, revision: str, current: dict) -> None:
     if refs.get(branch) != revision or refs.get(ref + "^{}", refs.get(ref)) != revision:
         raise ValueError("The release tag must point to the current Mem0 production branch commit.")
 
-    checkout = Path("/etc/dokploy/compose", current["appName"], "code")
     config = ROOT / "deploy" / "compose.yaml"
     release_dir = ROOT / "releases" / tag
     release_dir.mkdir(mode=0o700, exist_ok=True)
@@ -101,11 +131,8 @@ def send_release(tag: str, revision: str, current: dict) -> None:
     ):
         raise ValueError("Unexpected Mem0 release image names.")
 
-    def container(service_name):
-        return json.loads(output("docker", "inspect", f"{current['appName']}-{service_name}-1"))[0]
-
     for service_name, image in images.items():
-        if container(service_name)["Config"]["Image"] == image:
+        if container(current["appName"], service_name)["Config"]["Image"] == image:
             raise ValueError(
                 "Assign new image tags before starting a release. Refusing to replace an active image tag."
             )
@@ -152,21 +179,10 @@ def send_release(tag: str, revision: str, current: dict) -> None:
     deadline = time.monotonic() + 900
     while time.monotonic() < deadline:
         time.sleep(10)
-        state = dokploy("compose.one", composeId=compose_id)["composeStatus"]
-        if state == "error":
+        deployed = dokploy("compose.one", composeId=compose_id)
+        if deployed["composeStatus"] == "error":
             raise RuntimeError(f"Dokploy failed. The previous source and Compose file are in {previous}.")
-        if state == "done" and all(
-            (data := container(name))["Config"]["Image"] == image
-            and data["State"].get("Health", {}).get("Status") == "healthy"
-            for name, image in images.items()
-        ):
-            if output("git", "-C", str(checkout), "rev-parse", "HEAD") != revision:
-                raise RuntimeError("Dokploy checked out an unexpected revision.")
-            with urlopen("https://mem.moftkhar.ir/api/health", timeout=10) as response:
-                if json.load(response)["status"] != "ok":
-                    raise RuntimeError("The public dashboard health check failed.")
-            shutil.copyfile(release_compose, config)
-            print(f"Mem0 {tag} is healthy on production.", flush=True)
+        if verify_live_release(tag, revision, deployed):
             return
     raise TimeoutError(f"Dokploy did not become healthy. Rollback files are in {previous}.")
 
