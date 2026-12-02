@@ -26,9 +26,7 @@ jobs:
           set -euo pipefail
           deploy=server/deploy/production
           "$deploy/build.sh" apps
-          compose=$(docker compose -f "$deploy/compose.yaml" config --no-env-resolution --format=json)
-          runtime=$(jq -er '.services.api.image' <<< "$compose")
-          dashboard=$(jq -er '.services.dashboard.image' <<< "$compose")
+          read -r runtime dashboard <<< "$("$deploy/build.sh" images)"
           docker run --rm -v "$PWD/server/tests:/project-tests:ro" -e PYTHONPATH=/app --entrypoint python "$runtime" \
             -m unittest discover -s /project-tests -p 'test_project*.py'
           docker run --rm --entrypoint node "$dashboard" --check server.js

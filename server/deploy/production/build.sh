@@ -4,9 +4,13 @@ set -Eeuo pipefail
 src=$(cd -- "$(dirname -- "$0")" && pwd)
 repo=$(git -C "$src" rev-parse --show-toplevel)
 revision=$(git -C "$repo" rev-parse HEAD)
-compose=$(docker compose -f "$src/compose.yaml" config --no-env-resolution --format=json)
-runtime_image=$(jq -er '.services.api.image' <<< "$compose")
-dashboard_image=$(jq -er '.services.dashboard.image' <<< "$compose")
+runtime_image=$(awk '$1 == "x-release-runtime:" {print $3}' "$src/compose.yaml")
+dashboard_image=$(awk '$1 == "x-release-dashboard:" {print $3}' "$src/compose.yaml")
+: "${runtime_image:?Missing release runtime image}" "${dashboard_image:?Missing release dashboard image}"
+if [[ ${1:-} == images ]]; then
+  printf '%s %s\n' "$runtime_image" "$dashboard_image"
+  exit
+fi
 label="org.opencontainers.image.revision=$revision"
 ctx=$(mktemp -d)
 trap 'rm -rf -- "$ctx"' EXIT
