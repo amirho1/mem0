@@ -63,6 +63,10 @@ In **Open WebUI 0.6.31 or newer**, open **Admin Settings → Integrations → Ex
 
 For other clients, add a **Streamable HTTP** server at the same URL with the `Authorization: Bearer <scoped token>` header. Use the client’s secret store or environment-variable support. The tools are `remember`, `list_memories`, `search_memories`, `get_memory`, `update_memory`, and `delete_memory`. Clients that support only OAuth require a separate compatible bridge. This server uses static bearer credentials and its own scoped REST paths. Clients written for the Mem0 Cloud REST contract can use the MCP endpoint or adapt their HTTP calls to this API.
 
+### Connect OAuth clients to project memories
+
+Use the separate [Google OAuth MCP gateway](oauth-mcp/README.md) for ChatGPT, Claude, and Codex. It connects to the same project memories over the private Mem0 network and accepts the allowlisted Google account.
+
 ### Give a GPT read-only access to one project
 
 Issue a project-wide read-only key on the server with the stable ID shown in **Projects → Project settings**.
