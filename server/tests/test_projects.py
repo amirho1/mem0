@@ -1,6 +1,9 @@
 import base64
+import json
 import os
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -17,6 +20,8 @@ from routers import projects
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
+
+TEST_PAT = "github_pat_" + "a" * 32
 
 
 class ProjectsTest(unittest.TestCase):
@@ -75,6 +80,40 @@ class ProjectsTest(unittest.TestCase):
         self.assertEqual(self.client.delete(path).status_code, 409)
         memory.return_value.delete.assert_not_called()
 
+    @patch.object(projects, "project_vectors", return_value=[(0,)])
+    @patch.object(projects, "get_memory_instance")
+    def test_sync_reports_github_access_errors_without_leaking_credentials(self, get_memory, _vectors):
+        get_memory.return_value.vector_store.list.return_value = [[]]
+        created = self.client.post(
+            "/projects",
+            json={"id": "alpha", "name": "Alpha", "repository": "owner/repo", "branch": "main", "paths": ["."]},
+        )
+        self.assertEqual(created.status_code, 201)
+        real_client = httpx.Client
+
+        for status in (401, 403, 404, 429):
+            with self.subTest(status=status):
+                transport = httpx.MockTransport(lambda _: httpx.Response(status, json={"message": TEST_PAT}))
+                with (
+                    patch.dict(os.environ, {"MEM0_GITHUB_TOKENS_FILE": "/test/token.json"}),
+                    patch.object(project_git.Path, "read_text", return_value=json.dumps({"*": TEST_PAT})),
+                    patch.object(
+                        project_git.httpx, "Client", side_effect=lambda **kw: real_client(transport=transport, **kw)
+                    ),
+                    self.assertNoLogs("routers.projects"),
+                    self.assertLogs("httpx", level="INFO") as logs,
+                ):
+                    synced = self.client.post("/projects/alpha/sync")
+                self.assertEqual(synced.status_code, 200)
+                self.assertEqual(synced.json()["status"], "failed")
+                self.assertIn("GitHub denied access", synced.json()["error"])
+                self.assertNotIn(TEST_PAT, synced.text)
+                self.assertNotIn(TEST_PAT, "\n".join(logs.output))
+                self.assertNotIn(TEST_PAT, self.client.get("/projects/alpha").text)
+        get_memory.return_value.add.assert_not_called()
+        get_memory.return_value.update.assert_not_called()
+        get_memory.return_value.delete.assert_not_called()
+
 
 class GitSyncTest(unittest.TestCase):
     @patch.object(projects, "get_memory_instance")
@@ -131,10 +170,10 @@ class GitSyncTest(unittest.TestCase):
             projects.sync_repository(project)
         self.assertEqual(len(rows), 2)
 
-    def test_snapshot_uses_pinned_blobs_and_repository_specific_credentials(self):
+    def test_snapshot_uses_pinned_blobs_and_resolves_credentials(self):
         paths = {
-            "/repos/owner/repo/commits/feature/docs": {"sha": "commit-sha", "commit": {"tree": {"sha": "tree-sha"}}},
-            "/repos/owner/repo/git/trees/tree-sha": {
+            "commits/feature/docs": {"sha": "commit-sha", "commit": {"tree": {"sha": "tree-sha"}}},
+            "git/trees/tree-sha": {
                 "tree": [
                     {"type": "blob", "mode": "100644", "path": "docs/guide.md", "size": 6, "sha": "guide"},
                     {"type": "blob", "mode": "100644", "path": "docs/.env.json", "size": 6, "sha": "env"},
@@ -142,31 +181,67 @@ class GitSyncTest(unittest.TestCase):
                     {"type": "blob", "mode": "100644", "path": "docs/settings.json", "size": 44, "sha": "secret"},
                 ]
             },
-            "/repos/owner/repo/git/blobs/guide": {"encoding": "base64", "content": base64.b64encode(b"Guide").decode()},
-            "/repos/owner/repo/git/blobs/secret": {
+            "git/blobs/guide": {"encoding": "base64", "content": base64.b64encode(b"Guide").decode()},
+            "git/blobs/secret": {
                 "encoding": "base64",
-                "content": base64.b64encode(b"private_api_key: example-value-981").decode(),
+                "content": base64.b64encode(f"The example credential is {TEST_PAT}.".encode()).decode(),
             },
         }
+        cases = (
+            ("global first repo", {"*": TEST_PAT}, "owner/repo", TEST_PAT),
+            ("global second repo", {"*": TEST_PAT}, "owner/other", TEST_PAT),
+            ("legacy config", {"owner/repo": "specific-token"}, "OWNER/Repo", "specific-token"),
+            (
+                "case-insensitive override",
+                {"*": TEST_PAT, "Owner/Repo": "specific-token"},
+                "owner/repo",
+                "specific-token",
+            ),
+            ("legacy unmatched", {"owner/other": "specific-token"}, "owner/repo", None),
+            ("legacy empty entry", {"owner/repo": None}, "owner/repo", None),
+            ("empty map", {}, "owner/repo", None),
+            ("unconfigured", None, "owner/repo", None),
+        )
+        real_client = httpx.Client
 
         def request(req):
             self.assertEqual(req.url.host, "api.github.com")
-            self.assertEqual(req.headers["Authorization"], "Bearer test-credential")
-            return httpx.Response(200, json=paths[req.url.path])
-
-        real_client = httpx.Client
+            self.assertEqual(req.headers.get("Authorization"), f"Bearer {expected}" if expected else None)
+            prefix = f"/repos/{repository}/"
+            self.assertTrue(req.url.path.startswith(prefix))
+            return httpx.Response(200, json=paths[req.url.path.removeprefix(prefix)])
 
         def client(**kwargs):
             return real_client(transport=httpx.MockTransport(request), **kwargs)
 
         with (
-            patch.dict(os.environ, {"MEM0_GITHUB_TOKENS_FILE": "/test/token.json"}),
-            patch.object(project_git.Path, "read_text", return_value='{"owner/repo":"test-credential"}'),
+            TemporaryDirectory() as temporary,
+            patch.dict(os.environ),
             patch.object(project_git.httpx, "Client", side_effect=client),
         ):
-            sha, files = project_git.read_snapshot("owner/repo", "feature/docs", ["docs"], {}, monotonic() + 10)
-        self.assertEqual(sha, "commit-sha")
-        self.assertEqual(files, {"docs/guide.md": ("guide", ["Guide"])})
+            token_file = Path(temporary) / "tokens.json"
+            for label, credentials, repository, expected in cases:
+                with self.subTest(label):
+                    os.environ.pop("MEM0_GITHUB_TOKENS_FILE", None)
+                    if credentials is not None:
+                        token_file.write_text(json.dumps(credentials), encoding="utf-8")
+                        os.environ["MEM0_GITHUB_TOKENS_FILE"] = str(token_file)
+                    sha, files = project_git.read_snapshot(repository, "feature/docs", ["docs"], {}, monotonic() + 10)
+                    self.assertEqual(sha, "commit-sha")
+                    self.assertEqual(files, {"docs/guide.md": ("guide", ["Guide"])})
+
+    def test_invalid_credential_files_fail_safely_before_contacting_github(self):
+        invalid = (None, b"[", b"\xff", b"[]", b'{"*": 123}', b'{"*": "bad\\ntoken"}')
+        with TemporaryDirectory() as temporary, patch.object(project_git.httpx, "Client") as client:
+            token_file = Path(temporary) / "tokens.json"
+            with patch.dict(os.environ, {"MEM0_GITHUB_TOKENS_FILE": str(token_file)}):
+                for content in invalid:
+                    with self.subTest(content=content):
+                        if content is not None:
+                            token_file.write_bytes(content)
+                        with self.assertRaisesRegex(project_git.GitSyncError, "could not read its GitHub credentials"):
+                            project_git.read_snapshot("owner/repo", "main", ["."], {}, monotonic() + 10)
+            client.assert_not_called()
 
 
 if __name__ == "__main__":

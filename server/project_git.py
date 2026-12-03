@@ -73,11 +73,18 @@ def read_snapshot(repository: str, branch: str, paths: list[str], existing: dict
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "Mem0-Projects"}
     if credential_file:
         try:
-            token = json.loads(Path(credential_file).read_text()).get(repository.casefold())
+            tokens = json.loads(Path(credential_file).read_text(encoding="utf-8"))
+            if not isinstance(tokens, dict) or any(
+                value is not None and (not isinstance(value, str) or re.search(r"[^!-~]", value))
+                for value in tokens.values()
+            ):
+                raise ValueError("Invalid GitHub credential map.")
+            tokens = {name.casefold(): value for name, value in tokens.items()}
+            token = tokens.get(repository.casefold()) or tokens.get("*")
             if token:
                 headers["Authorization"] = f"Bearer {token}"
-        except (OSError, ValueError, AttributeError) as error:
-            raise GitSyncError("The server could not read its GitHub credentials.") from error
+        except (OSError, ValueError):
+            raise GitSyncError("The server could not read its GitHub credentials.") from None
 
     with httpx.Client(
         base_url=f"https://api.github.com/repos/{repository}/", headers=headers, trust_env=False

@@ -27,6 +27,7 @@ The Mem0 server and dashboard use [the v2.2.1 source revision](https://github.co
 | `MEM0_EMBEDDING_API_KEY`, `MEM0_EMBEDDING_BASE_URL`, `MEM0_DEFAULT_EMBEDDER_MODEL`, `MEM0_EMBEDDING_DIMS` | `api.env`, `embeddings.env`, Compose | Local multilingual E5 small, 384 dimensions |
 | `DASHBOARD_URL`, `AUTH_DISABLED`, `MEM0_TELEMETRY`, `REQUEST_LOG_RETENTION_DAYS` | Compose | HTTPS origin, authentication enabled, telemetry disabled, 30 days of request logs |
 | `MEM0_SCOPE_KEYS_FILE`, `MEM0_PUBLIC_HOST` | Compose | Read-only scoped credential fingerprints and MCP host/origin validation |
+| `MEM0_GITHUB_TOKENS_FILE` | Compose | Read-only GitHub credential map for dashboard project sync |
 
 Secret environment files are under `/etc/dokploy/mem0-production-private`, mode `0600`. The scope store contains SHA-256 fingerprints of random 256-bit bearer tokens. Treat the dashboard as instance-wide admin access. Application credentials enforce isolation on list and search as well as read, update, and deletion by UUID. In the operator dashboard these namespaces appear with the native user ID `project~user~agent`. The upstream dashboard’s API key and provider configuration screens are read-only in this deployment. Credential issue and rotation use the server utility, and model settings use the environment.
 
@@ -107,8 +108,20 @@ The dashboard uses the existing signed-in admin session and the same PostgreSQL,
 
 ### GitHub credentials and sync
 
-- Enter `owner/repository`, the branch name, and one repository-relative file or directory per line. Use `.` for the whole repository. After saving, select **Sync saved repository**. Sync reads the saved settings and displays its most recent result.
-- Keep the server credential map in `/etc/dokploy/mem0-production-private/github.tokens.json`, owned by `root:10001` with mode `0640`. Use a JSON object mapping lowercase repository names to fine-grained GitHub tokens restricted to **Contents: read** for those repositories. Use an empty object for public repositories. If you replace the credential file atomically, recreate the API container to refresh its file bind mount. The encrypted backup includes this file.
+1. In GitHub, open **Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token**. Choose the account or organization that owns the repositories as **Resource owner**, set an expiration, select **All repositories**, and set **Repository permissions → Contents** to **Read-only**. Leave other optional permissions unset. The token can read private repositories under that resource owner, including future repositories you can access. An organization may require approval. For a private repository under a different owner, use a repository-specific token. [GitHub's fine-grained token guide](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#creating-a-fine-grained-personal-access-token)
+2. Using your SSH access to `moftkhar-prod`, edit `/etc/dokploy/mem0-production-private/github.tokens.json` in a trusted root editor. Keep the existing entries and add `"*"` with the new token. Enter the token directly in the server file and keep its ownership `root:10001` and mode `0640`. Compose mounts it read-only at `/run/mem0-github/tokens.json`, and the encrypted backup includes it. If your editor replaces the file atomically, recreate the API container through Dokploy to refresh the file bind mount.
+
+   ```json
+   {
+     "*": "DEFAULT_GITHUB_TOKEN",
+     "amirho1/special-repo": "REPOSITORY_SPECIFIC_TOKEN"
+   }
+   ```
+
+   Sync uses the case-insensitive `owner/repository` entry first, then `"*"`. If neither is configured, public repositories can sync anonymously. Existing maps containing only repository entries still work. If GitHub denies access, check the selected token's expiration, repository access, **Contents** permission, any required approval, and the API rate limit.
+
+3. In the Mem0 project, enter `owner/repository`, the branch name, and one repository-relative file or directory per line. Use `.` for the whole repository. Save, then select **Sync saved repository**. The project displays the latest sync result.
+
 - Sync accepts UTF-8 Markdown, text, reStructuredText, AsciiDoc, JSON, YAML, and TOML. Select up to 24 documentation files, each up to 16 KiB, with up to 64 chunks across the project. Symlinks, hidden paths, common credential and build paths, binaries, and files matching known credential patterns are excluded. Review selected documentation for embedded sensitive values before importing. GitHub access or an incomplete tree stops reconciliation before vector changes. A retry reconciles any writes from an interrupted sync.
 - Saving different GitHub settings resets the displayed status. Sync the new settings to reconcile previously imported files. To remove an imported file, change the selected paths or remove the file in GitHub and sync. Project deletion offers retention or permanent removal.
 
