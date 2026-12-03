@@ -52,3 +52,7 @@ Use the same MCP URL in Claude's custom connector settings or in Codex with `cod
 - An unrelated Google account cannot exchange a code for an MCP token. A wrong-resource token request fails, and only valid access tokens can discover or call tools.
 - Run a real client login and discover all five tools. Restart only the gateway, use the same connection, and exercise an OAuth refresh grant to confirm that the client registration, token state, and signing key survived. Clean up the disposable memories and recheck the original dashboard.
 - For a repeatable local check, run `python -m pytest -q test_gateway.py` from this directory in a test environment with [requirements.lock](requirements.lock) and pytest installed. The suite uses FastMCP's actual HTTP handlers, with Google and Mem0 responses simulated.
+
+### GitHub project assets
+
+Call `list_project_assets` with the project name or ID to locate fonts, images, and design files. The returned `mem0://project-assets/…` URIs can be fetched through MCP `resources/read` with the same Google OAuth session. The Mem0 backend supplies the bytes from the registered GitHub blob.

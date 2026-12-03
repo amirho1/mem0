@@ -1,18 +1,19 @@
 """Admin dashboard projects backed by the production PostgreSQL Mem0 stack."""
 
-import logging
 import re
-from datetime import datetime, timezone
+from contextlib import ExitStack
 from pathlib import PurePosixPath
-from time import monotonic
 from typing import Annotated
+from urllib.parse import quote
 from uuid import UUID, uuid4
 
 from auth import require_admin
 from db import get_db
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from project_git import GitSyncError, read_snapshot
-from project_schema import Project
+from fastapi.responses import StreamingResponse
+from project_git import GitLimits, GitSyncError, asset_id, open_asset
+from project_schema import GitCatalog, GitSyncJob, Project
+from project_sync import active_job, enqueue_job, job_response
 from psycopg import sql
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from schemas import serialize_memory
@@ -20,6 +21,7 @@ from server_state import get_memory_instance
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from starlette.background import BackgroundTask
 
 router = APIRouter(prefix="/projects", tags=["projects"], dependencies=[Depends(require_admin)])
 DB = Annotated[Session, Depends(get_db)]
@@ -153,7 +155,11 @@ def get_project(project_id: Slug, db: DB):
 def update_project(project_id: Slug, body: ProjectSettings, db: DB):
     row = project_row(db, project_id, lock=True)
     if (row.repository, row.branch, row.paths) != (body.repository, body.branch, body.paths):
+        require_idle_project(db, project_id)
         row.last_sync = None
+        catalog = db.get(GitCatalog, project_id)
+        if catalog is not None:
+            db.delete(catalog)
     for key, value in body.model_dump().items():
         setattr(row, key, value)
     db.commit()
@@ -163,6 +169,7 @@ def update_project(project_id: Slug, body: ProjectSettings, db: DB):
 @router.delete("/{project_id}", status_code=204)
 def delete_project(project_id: Slug, db: DB, delete_memories: bool = False):
     row = project_row(db, project_id, lock=True)
+    require_idle_project(db, project_id)
     if delete_memories:
         memory = get_memory_instance()
         for (memory_id,) in project_vectors(project_id, sql.SQL("id")):
@@ -229,63 +236,97 @@ def delete_memory(project_id: Slug, memory_id: UUID, db: DB):
     return Response(status_code=204)
 
 
-def sync_repository(project: Project) -> dict:
-    memory = get_memory_instance()
-    agent_id = agent(project.id)
-    deadline = monotonic() + 70
-    # The DB row lock serializes syncs. Scan actual vectors so a retry sees work committed before a partial failure.
-    [rows] = memory.vector_store.list(filters={"agent_id": agent_id, "git_source": "*"}, top_k=None)
-    existing = {}
-    duplicates = []
-    for row in rows:
-        source = row.payload["git_source"]
-        slot = existing.setdefault(source["path"], {})
-        if source["part"] in slot:
-            duplicates.append(row.id)
-        else:
-            slot[source["part"]] = row
-
-    sha, snapshot = read_snapshot(project.repository, project.branch, project.paths, existing, deadline)
-    for path, (blob, contents) in snapshot.items():
-        for index, content in enumerate(contents):
-            if monotonic() > deadline:
-                raise GitSyncError("The sync ran out of time. Retry to pick up completed work.")
-            source = {
-                "repository": project.repository,
-                "branch": project.branch,
-                "path": path,
-                "commit": sha,
-                "blob": blob,
-                "part": index,
-                "parts": len(contents),
-            }
-            old = existing.get(path, {}).pop(index, None)
-            if old is None:
-                memory.add(content, agent_id=agent_id, metadata={"git_source": source}, infer=False)
-            elif old.payload["data"] != content:
-                memory.update(old.id, text=content, metadata={"git_source": source})
-            elif old.payload["git_source"] != source:
-                memory.vector_store.update(old.id, payload={**old.payload, "git_source": source})
-
-    for memory_id in duplicates + [row.id for slots in existing.values() for row in slots.values()]:
-        if monotonic() > deadline:
-            raise GitSyncError("The sync ran out of time. Retry to pick up completed work.")
-        memory.delete(memory_id)
-    return {"status": "succeeded", "commit": sha, "files": len(snapshot)}
+def require_idle_project(db: Session, project_id: str) -> None:
+    if active_job(db, project_id):
+        raise HTTPException(409, "Wait for the current Git sync to finish.")
 
 
-@router.post("/{project_id}/sync")
-def sync_project(project_id: Slug, db: DB):
+@router.post("/{project_id}/sync", status_code=202)
+def sync_project(project_id: Slug, db: DB, response: Response):
     row = project_row(db, project_id, lock=True)
     if not row.repository:
         raise HTTPException(422, "Save the GitHub settings before syncing.")
     try:
-        status = sync_repository(row)
-    except GitSyncError as error:
-        status = {"status": "failed", "error": str(error)}
-    except Exception:
-        logging.getLogger(__name__).exception("Project sync failed")
-        status = {"status": "failed", "error": "Mem0 or GitHub did not finish the sync. Try again."}
-    row.last_sync = {**status, "at": datetime.now(timezone.utc).isoformat()}
-    db.commit()
-    return row.last_sync
+        job = enqueue_job(db, row, GitLimits.from_env())
+    except ValueError as error:
+        raise HTTPException(503, str(error)) from error
+    response.headers["Location"] = f"/projects/{project_id}/sync/{job.id}"
+    return job_response(job)
+
+
+@router.get("/{project_id}/sync")
+def latest_sync_job(project_id: Slug, db: DB):
+    project_row(db, project_id)
+    job = active_job(db, project_id) or db.scalar(
+        select(GitSyncJob).where(GitSyncJob.project_id == project_id)
+        .order_by(GitSyncJob.created_at.desc(), GitSyncJob.id.desc()).limit(1)
+    )
+    return job_response(job) if job else None
+
+
+@router.get("/{project_id}/sync/skipped")
+def skipped_files(project_id: Slug, db: DB, offset: Annotated[int, Query(ge=0)] = 0):
+    project_row(db, project_id)
+    catalog = db.get(GitCatalog, project_id)
+    skipped = catalog.skipped if catalog else []
+    return {"results": skipped[offset:offset + 100], "has_more": offset + 100 < len(skipped)}
+
+
+@router.get("/{project_id}/sync/{job_id}")
+def get_sync_job(project_id: Slug, job_id: UUID, db: DB):
+    job = db.get(GitSyncJob, job_id)
+    if job is None or job.project_id != project_id:
+        raise HTTPException(404, "Sync job not found in this project.")
+    return job_response(job)
+
+
+@router.get("/{project_id}/assets")
+def list_assets(project_id: Slug, db: DB):
+    project_row(db, project_id)
+    catalog = db.get(GitCatalog, project_id)
+    return {"assets": [{"id": asset_id(asset["path"]), **asset} for asset in catalog.assets] if catalog else []}
+
+
+@router.get("/{project_id}/assets/{identifier}")
+def get_asset(
+    project_id: Slug,
+    identifier: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")],
+    db: DB,
+    preview: bool = False,
+):
+    catalog = db.get(GitCatalog, project_id)
+    asset = next((item for item in catalog.assets if asset_id(item["path"]) == identifier), None) if catalog else None
+    if asset is None:
+        raise HTTPException(404, "Asset not found in this project.")
+
+    db.rollback()  # Release the read transaction before opening a potentially long stream.
+    upstream = ExitStack()
+    try:
+        parts = upstream.enter_context(open_asset(asset, GitLimits.from_env().max_asset_bytes))
+    except (GitSyncError, ValueError):
+        upstream.close()
+        raise HTTPException(502, "GitHub could not deliver the registered asset. Check access or resync.") from None
+
+    def stream():
+        try:
+            yield from parts
+        except GitSyncError:
+            # Leave the HTTP response incomplete so clients detect an interrupted download.
+            raise RuntimeError("The GitHub asset stream was interrupted.") from None
+        finally:
+            upstream.close()
+
+    disposition = "inline" if preview and asset["type"] == "image" else "attachment"
+    media_type = "application/octet-stream" if asset["type"] == "design" else asset["mime_type"]
+    return StreamingResponse(
+        stream(),
+        media_type=media_type,
+        headers={
+            "Content-Length": str(asset["size"]),
+            "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(asset['name'], safe='')}",
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox; default-src 'none'",
+        },
+        background=BackgroundTask(upstream.close),
+    )

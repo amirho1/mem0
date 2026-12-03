@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+from asyncio import Lock
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -13,9 +14,12 @@ from uuid import UUID
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, StringConstraints
-from starlette.responses import JSONResponse, Response
+from starlette.background import BackgroundTask
+from starlette.responses import JSONResponse, Response, StreamingResponse
 
 NATIVE_URL = os.environ.get('MEM0_INTERNAL_URL', 'http://api:8000')
 INTERNAL_KEY = os.environ['MEM0_INTERNAL_API_KEY']
@@ -25,6 +29,10 @@ SLUG = re.compile(r'[a-z0-9][a-z0-9_-]{0,47}\Z', re.ASCII)
 TOKEN = re.compile(r'm0_[a-f0-9]{64}\Z', re.ASCII)
 MAX_BODY_BYTES = 128 * 1024
 MAX_INFERENCE_BYTES = 1600
+ASSET_ID = re.compile(r'[a-f0-9]{64}\Z', re.ASCII)
+ASSET_HEADERS = {'content-type', 'content-length', 'content-disposition', 'content-security-policy',
+                 'cache-control', 'x-content-type-options'}
+MCP_ASSET_READ = Lock()
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16_384)]
 SearchText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2048)]
 Limit = Annotated[int, Query(ge=1, le=100)]
@@ -85,6 +93,47 @@ async def native(method: str, path: str, **kwargs):
             raise HTTPException(response.status_code, 'Mem0 rejected the request')
         raise HTTPException(502, 'Mem0 operation failed')
     return response.json()
+
+
+async def asset_response(path: str, **kwargs):
+    try:
+        request = UPSTREAM.build_request('GET', path, **kwargs)
+        return await UPSTREAM.send(request, stream=True)
+    except httpx.RequestError as error:
+        raise HTTPException(502, 'Mem0 service unavailable') from error
+
+
+def stream_asset(response):
+    async def content():
+        try:
+            async for chunk in response.aiter_raw():
+                yield chunk
+        finally:
+            await response.aclose()
+
+    return StreamingResponse(
+        content(), status_code=response.status_code,
+        headers={key: value for key, value in response.headers.items() if key in ASSET_HEADERS},
+        background=BackgroundTask(response.aclose),
+    )
+
+
+def asset_path(scope: Scope, asset_id: str) -> str:
+    if not scope.project_read:
+        raise HTTPException(403, 'A read-only project credential is required')
+    if not ASSET_ID.fullmatch(asset_id):
+        raise HTTPException(404, 'Asset not found')
+    return f'/projects/{scope.project}/assets/{asset_id}'
+
+
+async def project_assets(scope: Scope) -> dict:
+    if not scope.project_read:
+        raise HTTPException(403, 'A read-only project credential is required')
+    data = await native('GET', f'/projects/{scope.project}/assets')
+    return {'assets': [
+        {**asset, 'resource_uri': f"mem0://project-assets/{scope.project}/{asset['id']}"}
+        for asset in data['assets']
+    ]}
 
 
 def public_memory(memory: dict, scope: Scope) -> dict:
@@ -197,6 +246,35 @@ async def delete_memory(memory_id: UUID) -> dict:
     return await delete_scope(MCP_SCOPE.get(), memory_id)
 
 
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+async def list_project_assets() -> dict:
+    """List GitHub images, fonts, and design assets in this read-only project's catalog."""
+    try:
+        return await project_assets(MCP_SCOPE.get())
+    except HTTPException as error:
+        raise ToolError(error.detail) from None
+
+
+@mcp.resource('mem0://project-assets/{project}/{asset_id}', mime_type='application/octet-stream')
+async def read_project_asset(project: str, asset_id: str) -> bytes:
+    """Read the binary contents of a registered GitHub project asset."""
+    scope = MCP_SCOPE.get()
+    if project != scope.project:
+        raise ValueError('Asset not found in this project.')
+    async with MCP_ASSET_READ:
+        try:
+            path = asset_path(scope, asset_id)
+            response = await asset_response(path, headers={'X-API-Key': INTERNAL_KEY})
+            try:
+                if not response.is_success:
+                    raise ValueError('Mem0 could not deliver this asset.')
+                return await response.aread()
+            finally:
+                await response.aclose()
+        except (HTTPException, httpx.RequestError):
+            raise ValueError('Mem0 could not deliver this asset.') from None
+
+
 MCP_APP = mcp.streamable_http_app()
 
 
@@ -247,6 +325,17 @@ async def project_details(scope: Scoped):
     return {key: project[key] for key in ('id', 'name', 'description', 'instructions', 'memory_count')}
 
 
+@api.get('/api/v1/project/assets')
+async def project_assets_api(scope: Scoped):
+    return await project_assets(scope)
+
+
+@api.get('/api/v1/project/assets/{asset_id}')
+async def project_asset_api(asset_id: str, scope: Scoped):
+    response = await asset_response(asset_path(scope, asset_id), headers={'X-API-Key': INTERNAL_KEY})
+    return stream_asset(response)
+
+
 @api.post('/api/v1/memories', status_code=201)
 async def create(body: CreateMemory, scope: Scoped):
     return await save(scope, body.text, body.infer)
@@ -292,10 +381,17 @@ async def admin_proxy(request: Request, path: str):
     token = request.headers.get('authorization', '')
     if (request.method, path) not in {('GET', 'auth/setup-status'), ('POST', 'auth/login')} and not token.lower().startswith('bearer '):
         raise HTTPException(401, 'Dashboard session required')
+    if request.method == 'GET' and re.fullmatch(r'projects/[a-z0-9_-]+/assets/[a-f0-9]{64}', path):
+        response = await asset_response(
+            f'/{path}', params=request.query_params.multi_items(), headers={'Authorization': token},
+        )
+        return stream_asset(response)
     response = await upstream(request.method, f'/{path}', params=request.query_params.multi_items(),
                               headers={'Authorization': token, 'Content-Type': request.headers.get('content-type', 'application/json')},
                               content=await request.body())
     headers = {k: v for k, v in response.headers.items() if k in {'content-type', 'www-authenticate', 'x-request-id'}}
+    if response.status_code == 202 and 'location' in response.headers:
+        headers['location'] = '/admin-api' + response.headers['location']
     return Response(content=response.content, status_code=response.status_code, headers=headers)
 
 

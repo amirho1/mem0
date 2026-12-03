@@ -106,7 +106,7 @@ The open-source server provides the dashboard, single-admin bootstrap, REST oper
 
 In **Dashboard → Projects**, create a project with a generated ID, or enter an existing scoped project ID such as `default` to include the memories already stored by its scoped REST and MCP clients. Renaming changes the display name. Mem0 stores dashboard-created memories under the stable agent ID `project:<id>`. Existing scoped clients keep their original project, user, and agent boundaries. Their credentials continue to address those namespaces, and project-owned dashboard memories are visible to the dashboard admin. A deleted project can be recreated with its previous ID to recover retained memories. The permanent deletion option also removes the project's existing scoped memories. Mem0's audit history and encrypted backups retain historical copies. Scoped credentials can still write afterward until they are revoked.
 
-Project settings, Markdown instructions, repository selection, and sync status live in `mem0_app.dashboard_projects`. An additive, idempotent PostgreSQL migration creates that table when the API starts. The upstream Alembic revision is unchanged, so previous images can start against the same databases. Instructions are returned as Markdown through the authenticated projects API. Mem0's extraction model configuration is instance-wide.
+Project settings, Markdown instructions, and the last sync result live in `mem0_app.dashboard_projects`. An additive, idempotent API startup creates `dashboard_git_sync_jobs` and `dashboard_git_catalogs` in the same database. Existing project and memory data needs no backfill. Run one `sync-worker` service from the same runtime image as the API. It shares the history volume, embedding service, and read-only GitHub token mount. Instructions are returned as Markdown through the authenticated projects API. Mem0's extraction model configuration is instance-wide.
 
 The dashboard uses the existing signed-in admin session and the same PostgreSQL, Mem0 vector store, embedding service, memory history, and UI components. GitHub's REST API supplies an immutable commit tree and blobs. Sync owns its imported memories and uses project, source path, and chunk position to reconcile updates and removals. Each Git memory carries the repository, branch, path, commit hash, blob hash, and chunk position. The project view links to the source at that commit.
 
@@ -126,8 +126,20 @@ The dashboard uses the existing signed-in admin session and the same PostgreSQL,
 
 3. In the Mem0 project, enter `owner/repository`, the branch name, and one repository-relative file or directory per line. Use `.` for the whole repository. Save, then select **Sync saved repository**. The project displays the latest sync result.
 
-- Sync accepts UTF-8 Markdown, text, reStructuredText, AsciiDoc, JSON, YAML, and TOML. Select up to 24 documentation files, each up to 16 KiB, with up to 64 chunks across the project. Symlinks, hidden paths, common credential and build paths, binaries, and files matching known credential patterns are excluded. Review selected documentation for embedded sensitive values before importing. GitHub access or an incomplete tree stops reconciliation before vector changes. A retry reconciles any writes from an interrupted sync.
-- Saving different GitHub settings resets the displayed status. Sync the new settings to reconcile previously imported files. To remove an imported file, change the selected paths or remove the file in GitHub and sync. Project deletion offers retention or permanent removal.
+- The worker pins a GitHub commit before reading project content. Job progress survives a closed dashboard or restarted container. A project can have one queued or running sync. The worker retries transient failures twice and reconciles committed chunks before embedding new ones.
+- Sync indexes UTF-8 Markdown, text, reStructuredText, AsciiDoc, JSON, YAML, and TOML. Raster images, fonts, and SVG appear in **Project assets**. The API retrieves bytes from GitHub on demand. SVG is available for download. Skipped files have reasons. Symlinks, submodules, hidden and sensitive paths, and text matching known credentials are excluded.
+- Stale Git knowledge is pruned after all desired chunks have been written. The previous asset catalog remains visible during a retry or a failed sync. Changing Git settings clears that catalog. Project Git settings changes and deletion are blocked while a job is active.
+- Set limits in the Dokploy Compose environment for **Mem0 Production**. Compose sends the same values to `api` and `sync-worker`. An active job uses the settings and limits saved when it was queued.
+
+| Variable | Default |
+| --- | ---: |
+| `MEM0_GIT_MAX_FILE_BYTES` | 16384 |
+| `MEM0_GIT_MAX_FILES` | 24 |
+| `MEM0_GIT_MAX_CHUNKS` | 64 |
+| `MEM0_GIT_CHUNK_LENGTH` | 1000 |
+| `MEM0_GIT_MAX_ASSET_BYTES` | 5242880 |
+| `MEM0_GIT_MAX_ASSET_FILES` | 100 |
+
 
 ### Project API
 
@@ -141,7 +153,13 @@ Use the existing dashboard admin JWT with `/admin-api` as the external prefix.
 | `GET /projects/{id}/memories?offset=0`, `POST /projects/{id}/memories` | List 20 memories per page or store verbatim `{"text":"…"}` |
 | `GET`, `PUT`, `DELETE /projects/{id}/memories/{memory-id}` | Read, update with `{"text":"…"}`, or delete one project memory |
 | `POST /projects/{id}/search` | Semantic search with `{"query":"…"}` |
-| `POST /projects/{id}/sync` | Synchronize saved GitHub settings and return the recorded result |
+| `POST /projects/{id}/sync` | Queue sync and return `202` with the job ID and status URL |
+| `GET /projects/{id}/sync`, `GET /projects/{id}/sync/{job_id}` | Read the latest job or a specific job, including progress and its result |
+| `GET /projects/{id}/sync/skipped?offset=0` | Read skipped files from the last published catalog |
+| `GET /projects/{id}/assets` | List the registered GitHub asset metadata |
+| `GET /projects/{id}/assets/{asset_id}` | Download the pinned asset. Use `?preview=true` for inline raster images |
+
+Read-only project credentials can call `GET /api/v1/project/assets` and `GET /api/v1/project/assets/{asset_id}` for their bound project. A normal project/user/agent token retains its existing scope. Both MCP gateways offer `list_project_assets` and `resources/read` for returned `mem0://` URIs. The Google OAuth gateway takes a project name or ID. The scoped bearer gateway uses the credential’s project.
 
 ### Fork releases and rollback
 
@@ -150,7 +168,7 @@ Production uses the `codex/mem0-projects` branch of [amirho1/mem0](https://githu
 1. Update the two `x-release-*` image tags at the top of `compose.yaml` on the release branch. Use fresh tags for both images.
 2. Push a release tag named `mem0-production-*` at the head of `codex/mem0-projects`. For example, tag the current branch head with `git tag mem0-production-2.2.1-projects-2` and push that tag after pushing the branch. Ordinary branch pushes leave the production deployment alone.
 3. The **Mem0 production** GitHub Actions workflow builds both images on GitHub-hosted Linux AMD64 runners from the exact tagged commit. It runs the project tests in the new runtime and packages the verified images. After the build succeeds, the deploy job sends the images to production over SSH. The restricted receiver verifies the source revision, image tags, and image labels, saves a backup and rollback files, and triggers Dokploy with the pinned Git tag and existing volumes. The workflow waits for the application containers and public dashboard health check.
-4. To roll back, restore the previous source settings and Compose definition in Dokploy and use **Deploy** with the same volumes. The previous images and source snapshot are kept on the production server. The additive project table stays available to a later release. For an upstream update, rebase the fork's project changes onto the selected server release and rerun the tests and isolated upgrade. Review pinned requirements, Dockerfiles, and environment patch anchors against that release.
+4. To roll back, restore the previous source settings and Compose definition in Dokploy and use **Deploy** with the same volumes. The previous images and source snapshot are kept on the production server. Before restoring a release without the worker, let active jobs finish and stop the worker. If emergency rollback interrupts a job, leave the worker stopped and review that job before resuming the newer release. The additive tables can remain in place. For an upstream update, rebase the fork's project changes onto the selected server release and rerun the tests and isolated upgrade. Review pinned requirements, Dockerfiles, and environment patch anchors against that release.
 
 The deployment credential resides in the fork's `mem0-production` GitHub environment. That environment allows only release tags matching `mem0-production-*`. The server-side SSH key is restricted to the Mem0 release receiver, and Dokploy credentials remain on the host. `build.sh apps` builds the two application images from scratch. `build.sh projects` reuses the verified `2.2.1-6` base for local testing, and `build.sh` builds the complete pinned stack.
 

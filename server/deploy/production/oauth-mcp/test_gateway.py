@@ -17,6 +17,8 @@ RESOURCE = f"{ORIGIN}/mcp"
 CALLBACK = "https://chatgpt.com/connector_platform_oauth_redirect"
 GOOGLE_SCOPE = "openid https://www.googleapis.com/auth/userinfo.email"
 GOOGLE_CLIENT = "test.apps.googleusercontent.com"
+FONT_ID = "a" * 64
+FONT = b"wOF2-test-font"
 VERIFIER = "test-pkce-verifier-value-for-this-gateway-and-test-client"
 
 
@@ -82,6 +84,12 @@ def upstream(monkeypatch, tmp_path):
         path = request.url.path
         if path == "/projects":
             return httpx2.Response(200, json=[{"id": "alpha", "name": "Alpha"}, {"id": "beta", "name": "Beta"}])
+        if path == "/projects/alpha/assets":
+            return httpx2.Response(200, json={"assets": [{"id": FONT_ID, "name": "Brand.woff2"}]})
+        if path == f"/projects/alpha/assets/{FONT_ID}":
+            return httpx2.Response(200, content=FONT)
+        if "/assets/" in path:
+            return httpx2.Response(404)
         if path == "/search":
             filters = json.loads(request.content)["filters"]
             assert filters["agent_id"] == "*"
@@ -293,6 +301,7 @@ def test_discovery_and_memory_tools_preserve_projects_and_ownership(upstream):
             "add_memory",
             "update_memory",
             "delete_memory",
+            "list_project_assets",
         }
         search = tool(client, token, "search_memories", query="memory")["structuredContent"]["results"]
         assert {item["project_id"] for item in search} == {"alpha", "beta", "default"}
@@ -312,3 +321,16 @@ def test_discovery_and_memory_tools_preserve_projects_and_ownership(upstream):
         assert (updated["id"], updated["project_id"], updated["memory"]) == (item["id"], "alpha", "Changed")
         delete = tool(client, token, "delete_memory", memory_id=item["id"])["structuredContent"]
         assert delete["deleted"] and tool(client, token, "get_memory", memory_id=item["id"])["isError"]
+
+
+def test_owner_can_discover_and_read_project_assets(upstream):
+    with TestClient(create_app(), base_url=ORIGIN, follow_redirects=False) as client:
+        response = client.post("/token", data=authorize(client, register(client)))
+        token = response.json()["access_token"]
+        assets = tool(client, token, "list_project_assets", project="Alpha")["structuredContent"]["assets"]
+        link = {"uri": assets[0]["resource_uri"]}
+        assert rpc(client, None, "resources/read", link).status_code == 401
+        result = rpc(client, token, "resources/read", link).json()["result"]["contents"]
+        assert base64.b64decode(result[0]["blob"]) == FONT
+        other = rpc(client, token, "resources/read", {"uri": f"mem0://project-assets/beta/{FONT_ID}"})
+        assert "error" in other.json()

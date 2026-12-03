@@ -96,3 +96,51 @@ class ProjectCredentialTest(unittest.TestCase):
             {"project": "personal", "user": "owner", "agent": "gpt"},
         )
         self.native.assert_called_once_with("GET", "/memories", params={"user_id": "personal~owner~gpt", "top_k": 20})
+
+    def test_assets_use_project_scope_and_gateway_streaming(self):
+        import base64
+
+        import httpx
+
+        asset_id = "a" * 64
+        font = b"wOF2-test"
+        self.native.return_value = {"assets": [{"id": asset_id, "name": "Brand.woff2"}]}
+        path = "/api/v1/project/assets"
+        self.assertEqual(self.client.get(path).status_code, 401)
+        self.assertEqual(self.client.get(path, headers=self.namespace_headers).status_code, 403)
+        listed = self.client.get(path, headers=self.project_headers).json()["assets"][0]
+        self.native.assert_called_once_with("GET", "/projects/personal/assets")
+
+        def backend(request):
+            self.assertEqual(request.url.path, f"/projects/personal/assets/{asset_id}")
+            self.assertIn(request.headers.get("authorization") or request.headers.get("x-api-key"),
+                          {"Bearer dashboard-session", "test-key"})
+            return httpx.Response(200, stream=httpx.ByteStream(font), headers={
+                "Content-Type": "font/woff2",
+                "Content-Length": str(len(font)),
+                "Content-Disposition": "attachment; filename=Brand.woff2",
+            })
+
+        upstream = httpx.AsyncClient(base_url="http://mem0", transport=httpx.MockTransport(backend))
+        with patch.object(gateway, "UPSTREAM", upstream), TestClient(gateway.app) as client:
+            response = client.get(f"{path}/{asset_id}", headers=self.project_headers)
+            self.assertEqual(response.content, font)
+            self.assertIn("attachment", response.headers["content-disposition"])
+            self.assertEqual(response.headers["x-content-type-options"], "nosniff")
+            self.assertEqual(client.get(f"{path}/{asset_id}", headers=self.namespace_headers).status_code, 403)
+            admin = client.get(f"/admin-api/projects/personal/assets/{asset_id}",
+                               headers={"Authorization": "Bearer dashboard-session"})
+            self.assertEqual(admin.content, font)
+
+            def read_resource(uri, headers):
+                return client.post("/mcp", headers={
+                    **headers, "Accept": "application/json, text/event-stream",
+                }, json={"jsonrpc": "2.0", "id": 1, "method": "resources/read", "params": {"uri": uri}})
+
+            same_project = read_resource(listed["resource_uri"], self.project_headers)
+            contents = same_project.json()["result"]["contents"]
+            self.assertEqual(base64.b64decode(contents[0]["blob"]), font)
+            self.assertIn("error", read_resource(
+                listed["resource_uri"].replace("/personal/", "/other/"), self.project_headers,
+            ).json())
+            self.assertEqual(read_resource(listed["resource_uri"], {}).status_code, 401)

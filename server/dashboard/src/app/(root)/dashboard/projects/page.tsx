@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useState } from "react";
+import { FormEvent, useCallback, useState } from "react";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import {
@@ -27,14 +27,7 @@ import { useApiQuery } from "@/hooks/use-api-query";
 import { getErrorMessage } from "@/lib/error-message";
 import { api } from "@/utils/api";
 import { ProjectMemories } from "./project-memories";
-
-type SyncStatus = {
-  status: "succeeded" | "failed";
-  at: string;
-  commit?: string;
-  files?: number;
-  error?: string;
-};
+import { ProjectSync, SyncStatus } from "./project-sync";
 
 type Project = {
   id: string;
@@ -213,6 +206,11 @@ function ProjectPanel({
   const [error, setError] = useState("");
   const [confirm, setConfirm] = useState<"keep" | "purge" | null>(null);
   const [memoryVersion, setMemoryVersion] = useState(0);
+  const [syncActive, setSyncActive] = useState(false);
+  const refreshAfterSync = useCallback(async () => {
+    setMemoryVersion((version) => version + 1);
+    await refresh();
+  }, [refresh]);
 
   async function run(action: string, operation: () => Promise<void>) {
     setError("");
@@ -243,15 +241,6 @@ function ProjectPanel({
           .filter(Boolean),
       });
       toast({ title: "Project saved", variant: "success" });
-    });
-  }
-
-  function sync() {
-    void run("sync", async () => {
-      const { data } = await api.post<SyncStatus>(`${path}/sync`);
-      setMemoryVersion((version) => version + 1);
-      if (data.status === "succeeded")
-        toast({ title: "GitHub sync completed", variant: "success" });
     });
   }
 
@@ -343,12 +332,13 @@ function ProjectPanel({
                     id="project-paths"
                     name="paths"
                     defaultValue={project.paths.join("\n")}
-                    placeholder={"README.md\ndocs"}
+                    placeholder={".\n"}
                     rows={3}
                   />
                   <p className="text-xs text-onSurface-default-secondary">
-                    Enter one repository-relative path per line. Private
-                    repositories use credentials configured on the server.
+                    Use . for the whole repository, or enter one file or
+                    directory per line. Private repositories use credentials
+                    configured on the server.
                   </p>
                 </div>
               </div>
@@ -358,36 +348,27 @@ function ProjectPanel({
             </fieldset>
           </form>
         </Card>
-        <Card className="space-y-3 p-4 sm:p-5">
-          <h2 className="font-semibold">Repository sync</h2>
-          <p role="status" className="text-sm text-onSurface-default-secondary">
-            {project.last_sync
-              ? `${project.last_sync.status === "succeeded" ? `Synced ${project.last_sync.files} files at commit ${project.last_sync.commit?.slice(0, 8)}` : project.last_sync.error} · ${new Date(project.last_sync.at).toLocaleString()}`
-              : "No sync recorded for these settings."}
-          </p>
-          <Button
-            variant="outline"
-            type="button"
-            onClick={sync}
-            disabled={Boolean(busy) || !project.repository}
-          >
-            {busy === "sync" ? "Syncing…" : "Sync saved repository"}
-          </Button>
-        </Card>
+        <ProjectSync
+          path={path}
+          canSync={Boolean(project.repository) && !busy}
+          lastSync={project.last_sync}
+          onActive={setSyncActive}
+          onFinished={refreshAfterSync}
+        />
         <Card className="space-y-3 p-4 sm:p-5">
           <h2 className="font-semibold">Delete project</h2>
           <div className="flex flex-wrap gap-2">
             <Button
               variant="outline"
               onClick={() => setConfirm("keep")}
-              disabled={Boolean(busy)}
+              disabled={Boolean(busy) || syncActive}
             >
               Delete project only
             </Button>
             <Button
               variant="destructive"
               onClick={() => setConfirm("purge")}
-              disabled={Boolean(busy)}
+              disabled={Boolean(busy) || syncActive}
             >
               Delete project and memories
             </Button>

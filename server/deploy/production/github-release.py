@@ -78,23 +78,26 @@ def container(app_name: str, service: str) -> dict:
 def verify_live_release(tag: str, revision: str, current: dict) -> bool:
     if current["customGitBranch"] != tag or current["composeStatus"] != "done":
         return False
-    for service in ("api", "dashboard", "gateway"):
+    checkout = Path("/etc/dokploy/compose", current["appName"], "code")
+    if output("git", "-C", str(checkout), "rev-parse", "HEAD") != revision:
+        raise RuntimeError("Dokploy checked out an unexpected revision.")
+
+    source = output("git", "-C", str(checkout), "show", f"{revision}:{COMPOSE}")
+    services = ("api", "dashboard", "gateway")
+    if re.search(r"^  sync-worker:", source, re.MULTILINE):
+        services += ("sync-worker",)
+    for service in services:
         data = container(current["appName"], service)
         if (
             data["State"].get("Health", {}).get("Status") != "healthy"
             or (data["Config"]["Labels"] or {}).get("org.opencontainers.image.revision") != revision
         ):
             return False
-    checkout = Path("/etc/dokploy/compose", current["appName"], "code")
-    if output("git", "-C", str(checkout), "rev-parse", "HEAD") != revision:
-        raise RuntimeError("Dokploy checked out an unexpected revision.")
-
     probe = Request("https://mem.moftkhar.ir/api/health", headers={"User-Agent": "Mem0-Release-Health/1.0"})
     with urlopen(probe, timeout=10) as response:
         if json.load(response)["status"] != "ok":
             raise RuntimeError("The public dashboard health check failed.")
 
-    source = output("git", "-C", str(checkout), "show", f"{revision}:{COMPOSE}")
     (ROOT / "deploy" / "compose.yaml").write_text(source + "\n")
     print(f"Mem0 {tag} is healthy on production.", flush=True)
     return True
@@ -126,6 +129,7 @@ def send_release(tag: str, revision: str, current: dict) -> None:
     images = {name: services[name]["image"] for name in ("api", "dashboard", "gateway")}
     if (
         images["gateway"] != images["api"]
+        or ("sync-worker" in services and services["sync-worker"]["image"] != images["api"])
         or not re.fullmatch(r"mem0-production-runtime:[a-zA-Z0-9][a-zA-Z0-9._-]{0,100}", images["api"])
         or not re.fullmatch(r"mem0-production-dashboard:[a-zA-Z0-9][a-zA-Z0-9._-]{0,100}", images["dashboard"])
     ):

@@ -1,6 +1,7 @@
 """Google-authenticated MCP access to a single owner's existing Mem0 projects."""
 
 import re
+from asyncio import Lock
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
 from urllib.parse import parse_qs
@@ -28,6 +29,7 @@ from starlette.responses import JSONResponse
 
 SLUG_PATTERN = r"[a-z0-9][a-z0-9_-]{0,47}"
 SLUG = re.compile(SLUG_PATTERN)
+ASSET_ID = re.compile(r"[a-f0-9]{64}")
 LEGACY_SCOPE = re.compile(rf"({SLUG_PATTERN})~({SLUG_PATTERN})~({SLUG_PATTERN})")
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16_384)]
 SearchText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2048)]
@@ -121,6 +123,7 @@ class Mem0:
     def __init__(self, api: httpx2.AsyncClient, legacy_user: str):
         self.api = api
         self.legacy_user = legacy_user
+        self.asset_read = Lock()
 
     async def request(self, method: str, path: str, **kwargs: Any) -> Any:
         try:
@@ -199,6 +202,26 @@ class Mem0:
         response = await self.request("POST", f"/projects/{project_id}/memories", json={"text": text})
         return {"results": [self.public_memory(item, project_id, projects) for item in response["results"]]}
 
+    async def assets(self, project: str) -> dict:
+        project_id = self.project_id(project, await self.projects())
+        data = await self.request("GET", f"/projects/{project_id}/assets")
+        return {"assets": [
+            {**asset, "resource_uri": f"mem0://project-assets/{project_id}/{asset['id']}"}
+            for asset in data["assets"]
+        ]}
+
+    async def read_asset(self, project: str, asset_id: str) -> bytes:
+        if not SLUG.fullmatch(project) or not ASSET_ID.fullmatch(asset_id):
+            raise ToolError("Asset not found")
+        async with self.asset_read:
+            try:
+                response = await self.api.get(f"/projects/{project}/assets/{asset_id}")
+            except httpx2.RequestError:
+                raise ToolError("Mem0 could not deliver this asset") from None
+            if not response.is_success:
+                raise ToolError("Mem0 could not deliver this asset")
+            return response.content
+
     async def get(self, memory_id: UUID) -> dict:
         # Upstream allows reads by UUID. Check ownership before returning data or performing a write.
         item = await self.request("GET", f"/memories/{memory_id}")
@@ -269,6 +292,16 @@ def create_app():
     async def get_memory(ctx: Context, memory_id: UUID) -> dict:
         """Retrieve one memory by its ID, including its original project."""
         return await ctx.lifespan_context["mem0"].get(memory_id)
+
+    @mcp.tool(annotations=READ_ONLY)
+    async def list_project_assets(ctx: Context, project: ProjectChoice) -> dict:
+        """List GitHub images, fonts, and design assets by project name or ID."""
+        return await ctx.lifespan_context["mem0"].assets(project)
+
+    @mcp.resource("mem0://project-assets/{project}/{asset_id}", mime_type="application/octet-stream")
+    async def read_project_asset(ctx: Context, project: str, asset_id: str) -> bytes:
+        """Read the binary contents of a registered GitHub project asset."""
+        return await ctx.lifespan_context["mem0"].read_asset(project, asset_id)
 
     @mcp.tool(annotations=ADD)
     async def add_memory(ctx: Context, project: ProjectChoice, text: Text) -> dict:

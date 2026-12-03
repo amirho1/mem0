@@ -1,6 +1,6 @@
 FROM mem0-production-runtime:2.2.1-6
 USER root
-COPY server/main.py server/schemas.py server/project_git.py server/project_schema.py /app/
+COPY server/main.py server/schemas.py server/project_git.py server/project_schema.py server/project_sync.py /app/
 COPY server/routers/projects.py /app/routers/
 COPY server/deploy/production/gateway.py server/deploy/production/prepare_upstream.py /app/
 RUN python /app/prepare_upstream.py

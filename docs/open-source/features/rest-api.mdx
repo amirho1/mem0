@@ -312,6 +312,10 @@ The `/auth/*`, `/api-keys`, `/requests`, and `/entities` routes are new to the s
 
 ---
 
+### GitHub projects in the amirho1 fork
+
+The fork’s dashboard project API queues GitHub sync through `POST /projects/{id}/sync` and returns HTTP 202 with a job ID. Use `GET /projects/{id}/sync/{job_id}` to read progress and the final counts. The matching Compose stack runs a PostgreSQL-backed worker. For the project asset endpoints and GitHub token configuration, see the [fork’s production runbook](https://github.com/amirho1/mem0/blob/codex/mem0-projects/server/deploy/production/README.md#dashboard-projects).
+
 ## Verify the feature is working
 
 - Hit the root route and `/docs` to confirm the server is reachable.

@@ -22,6 +22,34 @@ x-runtime: &runtime
   environment:
     MEM0_TELEMETRY: 'false'
 
+x-project-env: &project-env
+  DASHBOARD_URL: https://mem.moftkhar.ir
+  AUTH_DISABLED: 'false'
+  POSTGRES_HOST: postgres
+  POSTGRES_DB: mem0_vectors
+  APP_DB_NAME: mem0_app
+  POSTGRES_USER: mem0
+  HISTORY_DB_PATH: /app/history/history.db
+  MEM0_DIR: /app/history/sdk
+  MEM0_DEFAULT_EMBEDDER_MODEL: multilingual-e5-small
+  MEM0_EMBEDDING_BASE_URL: http://embeddings:8000/v1
+  MEM0_EMBEDDING_DIMS: '384'
+  MEM0_GITHUB_TOKENS_FILE: /run/mem0-github/tokens.json
+  MEM0_GIT_MAX_FILE_BYTES: ${MEM0_GIT_MAX_FILE_BYTES:-16384}
+  MEM0_GIT_MAX_FILES: ${MEM0_GIT_MAX_FILES:-24}
+  MEM0_GIT_MAX_CHUNKS: ${MEM0_GIT_MAX_CHUNKS:-64}
+  MEM0_GIT_CHUNK_LENGTH: ${MEM0_GIT_CHUNK_LENGTH:-1000}
+  MEM0_GIT_MAX_ASSET_BYTES: ${MEM0_GIT_MAX_ASSET_BYTES:-5242880}
+  MEM0_GIT_MAX_ASSET_FILES: ${MEM0_GIT_MAX_ASSET_FILES:-100}
+
+x-project-volumes: &project-volumes
+  - history:/app/history
+  - type: bind
+    source: /etc/dokploy/mem0-production-private/github.tokens.json
+    target: /run/mem0-github/tokens.json
+    read_only: true
+    bind: {create_host_path: false}
+
 services:
   postgres:
     <<: *service
@@ -91,26 +119,9 @@ services:
     cpus: 0.65
     env_file: [/etc/dokploy/mem0-production-private/api.env]
     environment:
-      DASHBOARD_URL: https://mem.moftkhar.ir
-      AUTH_DISABLED: 'false'
-      POSTGRES_HOST: postgres
-      POSTGRES_DB: mem0_vectors
-      APP_DB_NAME: mem0_app
-      POSTGRES_USER: mem0
-      HISTORY_DB_PATH: /app/history/history.db
-      MEM0_DIR: /app/history/sdk
-      MEM0_DEFAULT_EMBEDDER_MODEL: multilingual-e5-small
-      MEM0_EMBEDDING_BASE_URL: http://embeddings:8000/v1
-      MEM0_EMBEDDING_DIMS: '384'
-      MEM0_GITHUB_TOKENS_FILE: /run/mem0-github/tokens.json
+      <<: *project-env
       REQUEST_LOG_RETENTION_DAYS: '30'
-    volumes:
-      - history:/app/history
-      - type: bind
-        source: /etc/dokploy/mem0-production-private/github.tokens.json
-        target: /run/mem0-github/tokens.json
-        read_only: true
-        bind: {create_host_path: false}
+    volumes: *project-volumes
     networks:
       application:
         aliases: [mem0-native-backend]
@@ -124,6 +135,26 @@ services:
       interval: 20s
       timeout: 6s
       retries: 5
+      start_period: 30s
+
+  sync-worker:
+    <<: *runtime
+    image: *release-runtime
+    mem_limit: 480m
+    cpus: 0.65
+    command: [python, -m, project_sync]
+    env_file: [/etc/dokploy/mem0-production-private/api.env]
+    environment: *project-env
+    volumes: *project-volumes
+    networks: [data, github-egress]
+    depends_on:
+      api: {condition: service_healthy}
+    stop_grace_period: 45s
+    healthcheck:
+      test: [CMD, python, -c, "import pathlib,time; assert time.time()-pathlib.Path('/tmp/mem0-git-sync-worker').stat().st_mtime < 90"]
+      interval: 15s
+      timeout: 4s
+      retries: 4
       start_period: 30s
 
   dashboard:
