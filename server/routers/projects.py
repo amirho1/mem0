@@ -1,5 +1,6 @@
 """Admin dashboard projects backed by the production PostgreSQL Mem0 stack."""
 
+import logging
 import re
 from contextlib import ExitStack
 from pathlib import PurePosixPath
@@ -11,7 +12,7 @@ from auth import require_admin
 from db import get_db
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
-from project_git import GitLimits, GitSyncError, asset_id, open_asset
+from project_git import GitLimits, GitSyncError, asset_id, log_git_event, open_asset
 from project_schema import GitCatalog, GitSyncJob, Project
 from project_sync import active_job, enqueue_job, job_response
 from psycopg import sql
@@ -250,6 +251,14 @@ def sync_project(project_id: Slug, db: DB, response: Response):
         job = enqueue_job(db, row, GitLimits.from_env())
     except ValueError as error:
         raise HTTPException(503, str(error)) from error
+    log_git_event(
+        logging.INFO,
+        "git_sync_job_queued",
+        repository=row.repository,
+        branch=row.branch,
+        job_id=str(job.id),
+        retry_status="queued",
+    )
     response.headers["Location"] = f"/projects/{project_id}/sync/{job.id}"
     return job_response(job)
 
@@ -303,14 +312,36 @@ def get_asset(
     upstream = ExitStack()
     try:
         parts = upstream.enter_context(open_asset(asset, GitLimits.from_env().max_asset_bytes))
-    except (GitSyncError, ValueError):
+    except (GitSyncError, ValueError) as error:
         upstream.close()
+        if not isinstance(error, GitSyncError):
+            log_git_event(
+                logging.ERROR,
+                "github_asset_failed",
+                endpoint=f"/repos/{asset.get('repository')}/git/blobs/{asset.get('blob')}",
+                repository=asset.get("repository"),
+                exception_type=type(error).__name__,
+                retry_status="on_demand_failed",
+                error_code="invalid_git_limits",
+            )
         raise HTTPException(502, "GitHub could not deliver the registered asset. Check access or resync.") from None
 
     def stream():
         try:
             yield from parts
-        except GitSyncError:
+        except GitSyncError as error:
+            log_git_event(
+                logging.WARNING,
+                "github_asset_stream_interrupted",
+                http_status=error.http_status,
+                endpoint=error.endpoint or f"/repos/{asset.get('repository')}/git/blobs/{asset.get('blob')}",
+                github_request_id=error.github_request_id,
+                content_type=error.content_type,
+                repository=asset.get("repository"),
+                exception_type=type(error).__name__,
+                retry_status="on_demand_stream_interrupted",
+                error_code=error.code,
+            )
             # Leave the HTTP response incomplete so clients detect an interrupted download.
             raise RuntimeError("The GitHub asset stream was interrupted.") from None
         finally:

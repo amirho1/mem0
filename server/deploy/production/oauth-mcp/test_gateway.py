@@ -334,3 +334,177 @@ def test_owner_can_discover_and_read_project_assets(upstream):
         assert base64.b64decode(result[0]["blob"]) == FONT
         other = rpc(client, token, "resources/read", {"uri": f"mem0://project-assets/beta/{FONT_ID}"})
         assert "error" in other.json()
+
+
+def test_proxied_cimd_fallback_supports_antigravity_and_blocks_ssrf(monkeypatch, upstream):
+    import gateway as gw
+    from fastmcp.server.auth.cimd import CIMDFetchError
+
+    AGY_CLIENT_ID = "https://antigravity.google/oauth/client-metadata.json"
+    AGY_CALLBACK = "https://antigravity.google/oauth-callback"
+    PROXY_URL = "http://proxyuser:proxypass@xray-proxy:8080"
+
+    monkeypatch.setenv("CIMD_PROXY_URL", PROXY_URL)
+
+    # Mock DNS resolution for validate_url without real network calls:
+    # antigravity.google -> public IP; private/link-local literal IPs -> rejected by validate_url.
+    async def fake_resolve(hostname: str, port: int = 443):
+        if hostname == "antigravity.google":
+            return ["34.111.134.1"]
+        if hostname in {"127.0.0.1", "169.254.169.254"}:
+            return [hostname]
+        return ["93.184.216.34"]
+
+    monkeypatch.setattr(gw, "validate_url", gw.validate_url)
+    import fastmcp.server.auth.ssrf as ssrf_mod
+
+    monkeypatch.setattr(ssrf_mod, "resolve_hostname", fake_resolve)
+
+    # Simulate direct CIMD fetch returning 403 from geo-blocked server IP.
+    async def fail_direct_cimd(self, client_id_url: str):
+        raise CIMDFetchError(f"HTTP 403 fetching {client_id_url}")
+
+    monkeypatch.setattr(gw.CIMDFetcher, "fetch", fail_direct_cimd)
+
+    proxy_calls: list[tuple[str, str | None]] = []
+    proxy_status = {"code": 200}
+
+    def proxy_transport(request):
+        if request.url.host == "antigravity.google":
+            if proxy_status["code"] != 200:
+                return httpx2.Response(proxy_status["code"], text="upstream error")
+            return httpx2.Response(
+                200,
+                headers={"Cache-Control": "public, max-age=0, s-maxage=60, stale-if-error=86400"},
+                json={
+                    "client_id": AGY_CLIENT_ID,
+                    "client_name": "Google Antigravity",
+                    "redirect_uris": [AGY_CALLBACK],
+                    "grant_types": ["authorization_code", "refresh_token"],
+                    "response_types": ["code"],
+                    "token_endpoint_auth_method": "none",
+                },
+            )
+        raise AssertionError(f"Unexpected proxied host: {request.url.host}")
+
+    import httpx2._client as _httpx2_client
+
+    RealAsyncClient = _httpx2_client.AsyncClient
+    upstream_async_client = httpx2.AsyncClient
+
+    def tracking_async_client(*args, **kwargs):
+        proxy_arg = kwargs.pop("proxy", None)
+        if proxy_arg is not None:
+            assert proxy_arg == PROXY_URL
+            assert kwargs.get("trust_env") is False
+            proxy_calls.append(("proxied", proxy_arg))
+            return RealAsyncClient(*args, **{**kwargs, "transport": httpx2.MockTransport(proxy_transport)})
+        return upstream_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx2, "AsyncClient", tracking_async_client)
+
+    with TestClient(create_app(), base_url=ORIGIN, follow_redirects=False) as client:
+        # 1. SSRF URLs must be blocked locally before ever touching the proxy.
+        for ssrf_client in ("https://127.0.0.1/client.json", "https://169.254.169.254/latest/meta-data"):
+            bad = client.get(
+                "/authorize",
+                params={
+                    "client_id": ssrf_client,
+                    "response_type": "code",
+                    "redirect_uri": "https://evil.example/cb",
+                    "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+                    "code_challenge_method": "S256",
+                    "resource": RESOURCE,
+                },
+                headers={"Accept": "application/json"},
+            )
+            assert bad.status_code == 400
+        assert proxy_calls == []
+
+        # 2. Invalid redirect_uri for Antigravity CIMD must still be rejected.
+        bad_redir = client.get(
+            "/authorize",
+            params={
+                "client_id": AGY_CLIENT_ID,
+                "response_type": "code",
+                "redirect_uri": "https://evil.example/cb",
+                "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+                "code_challenge_method": "S256",
+                "resource": RESOURCE,
+            },
+            headers={"Accept": "application/json"},
+        )
+        assert bad_redir.status_code == 400
+        assert len(proxy_calls) == 1
+
+        # 3. Valid Antigravity /authorize -> /consent -> /auth/callback -> /token uses cached CIMD (no second proxy call).
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(VERIFIER.encode()).digest()).decode().rstrip("=")
+        auth_resp = client.get(
+            "/authorize",
+            params={
+                "client_id": AGY_CLIENT_ID,
+                "response_type": "code",
+                "redirect_uri": AGY_CALLBACK,
+                "state": "agy-state",
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "resource": RESOURCE,
+                "scope": GOOGLE_SCOPE,
+            },
+        )
+        assert auth_resp.status_code == 302, auth_resp.text
+        consent = client.get(auth_resp.headers["location"])
+        fields = dict(re.findall(r'name="(txn_id|csrf_token)" value="([^"]+)"', consent.text))
+        approval = client.post("/consent", data={**fields, "action": "approve"})
+        google_url = urlsplit(approval.headers["location"])
+        assert google_url.hostname == "accounts.google.com"
+        g_params = parse_qs(google_url.query)
+        cb = client.get("/auth/callback", params={"state": g_params["state"][0], "code": "google-code"})
+        assert cb.status_code == 302
+        redirect = urlsplit(cb.headers["location"])
+        assert f"{redirect.scheme}://{redirect.netloc}{redirect.path}" == AGY_CALLBACK
+        code = parse_qs(redirect.query)["code"][0]
+
+        tok = client.post(
+            "/token",
+            data={
+                "grant_type": "authorization_code",
+                "client_id": AGY_CLIENT_ID,
+                "code": code,
+                "redirect_uri": AGY_CALLBACK,
+                "code_verifier": VERIFIER,
+                "resource": RESOURCE,
+            },
+        )
+        assert tok.status_code == 200, tok.text
+        tokens = tok.json()
+        assert len(proxy_calls) == 1  # served from fresh proxied cache
+        assert rpc(client, tokens["access_token"], "tools/list").status_code == 200
+
+        # 4. Expire fresh cache and simulate proxy 503: stale-if-error still allows refresh!
+        proxy_status["code"] = 503
+        real_time = gw.time.time
+        monkeypatch.setattr(gw.time, "time", lambda: real_time() + 400.0)
+        refreshed = client.post(
+            "/token",
+            data={
+                "grant_type": "refresh_token",
+                "client_id": AGY_CLIENT_ID,
+                "refresh_token": tokens["refresh_token"],
+                "resource": RESOURCE,
+            },
+        )
+        assert refreshed.status_code == 200, refreshed.text
+        assert len(proxy_calls) == 2
+
+
+def test_cimd_proxy_url_settings_validation(monkeypatch, upstream):
+    import gateway as gw
+    from pydantic import ValidationError
+
+    monkeypatch.setenv("CIMD_PROXY_URL", "   ")
+    assert gw.Settings().cimd_proxy_url is None
+
+    monkeypatch.setenv("CIMD_PROXY_URL", "socks5://xray-proxy:1080")
+    with pytest.raises(ValidationError):
+        gw.Settings()

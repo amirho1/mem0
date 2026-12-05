@@ -15,6 +15,7 @@ export type SyncStatus = {
   assets?: number;
   skipped?: number;
   error?: string;
+  code?: string;
 };
 
 type Job = {
@@ -82,6 +83,11 @@ export function ProjectSync({
     job && ["queued", "running", "retrying"].includes(job.status),
   );
   const jobId = active ? job?.job_id : undefined;
+  const displayedSync =
+    job?.result &&
+    (!lastSync || new Date(job.result.at) >= new Date(lastSync.at))
+      ? job.result
+      : lastSync;
 
   useEffect(() => {
     const request = new AbortController();
@@ -153,30 +159,44 @@ export function ProjectSync({
               </>
             )}
           </p>
-        ) : lastSync?.status === "succeeded" ? (
+        ) : displayedSync?.status === "succeeded" ? (
           <>
             <p className="font-medium">Synchronization completed</p>
             <p>
-              {lastSync.files} knowledge{" "}
-              {lastSync.files === 1 ? "file" : "files"} indexed
-              {lastSync.assets !== undefined &&
-                ` · ${lastSync.assets} ${lastSync.assets === 1 ? "asset" : "assets"} registered`}
-              {lastSync.skipped !== undefined &&
-                ` · ${lastSync.skipped} files skipped`}
+              {displayedSync.files} knowledge{" "}
+              {displayedSync.files === 1 ? "file" : "files"} indexed
+              {displayedSync.assets !== undefined &&
+                ` · ${displayedSync.assets} ${displayedSync.assets === 1 ? "asset" : "assets"} registered`}
+              {displayedSync.skipped !== undefined &&
+                ` · ${displayedSync.skipped} files skipped`}
             </p>
             <p className="text-onSurface-default-secondary">
-              Commit <code>{lastSync.commit?.slice(0, 8)}</code>
+              Commit <code>{displayedSync.commit?.slice(0, 8)}</code>
               {" · "}
-              {new Date(lastSync.at).toLocaleString()}
+              {new Date(displayedSync.at).toLocaleString()}
+            </p>
+          </>
+        ) : displayedSync ? (
+          <>
+            <p className="font-medium text-destructive">
+              Synchronization failed
+            </p>
+            <p className="text-destructive">
+              {displayedSync.error || "Synchronization failed."}
+            </p>
+            <p className="text-onSurface-default-secondary">
+              {displayedSync.commit && (
+                <>
+                  Last commit <code>{displayedSync.commit.slice(0, 8)}</code>
+                  {" · "}
+                </>
+              )}
+              {new Date(displayedSync.at).toLocaleString()}
             </p>
           </>
         ) : (
-          <p
-            className={
-              lastSync ? "text-destructive" : "text-onSurface-default-secondary"
-            }
-          >
-            {lastSync?.error || "No sync recorded for these settings."}
+          <p className="text-onSurface-default-secondary">
+            No sync recorded for these settings.
           </p>
         )}
       </div>
@@ -193,9 +213,9 @@ export function ProjectSync({
         {starting ? "Queuing sync…" : "Sync saved repository"}
       </Button>
       <AssetCatalog
-        key={lastSync?.at ?? path}
+        key={displayedSync?.at ?? path}
         path={path}
-        hasSkips={Boolean(lastSync?.skipped)}
+        hasSkips={Boolean(displayedSync?.skipped)}
       />
     </Card>
   );

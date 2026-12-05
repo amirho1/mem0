@@ -1,17 +1,26 @@
 """Google-authenticated MCP access to a single owner's existing Mem0 projects."""
 
+import asyncio
+import json
 import re
+import time
 from asyncio import Lock
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Annotated, Any
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlparse
 from uuid import UUID
 
 import httpx2
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth import AccessToken
+from fastmcp.server.auth.cimd import CIMDDocument, CIMDFetcher, CIMDValidationError
+from fastmcp.server.auth.oauth_proxy.models import ProxyDCRClient
 from fastmcp.server.auth.providers.google import GoogleProvider
+from fastmcp.server.auth.ssrf import SSRFError, validate_url
+from fastmcp.utilities.logging import get_logger
 from mcp.server.auth.provider import TokenError
 from mcp.types import ToolAnnotations
 from pydantic import (
@@ -39,6 +48,7 @@ Limit = Annotated[int, Field(ge=1, le=50)]
 READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 ADD = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
 EDIT = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
+logger = get_logger(__name__)
 
 
 class Settings(BaseSettings):
@@ -53,6 +63,20 @@ class Settings(BaseSettings):
     mem0_backend_url: AnyHttpUrl
     mem0_internal_api_key: SecretStr = Field(min_length=1)
     mem0_legacy_user: Annotated[str, StringConstraints(pattern=rf"^{SLUG_PATTERN}$")]
+    cimd_proxy_url: SecretStr | None = None
+
+    @field_validator("cimd_proxy_url", mode="before")
+    @classmethod
+    def valid_cimd_proxy_url(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return None
+            parsed = urlparse(stripped)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.fragment:
+                raise ValueError("CIMD_PROXY_URL must be a valid HTTP or HTTPS proxy URL")
+            return stripped
+        return value
 
     @field_validator("mcp_public_origin")
     @classmethod
@@ -66,11 +90,256 @@ class Settings(BaseSettings):
         return value
 
 
+@dataclass
+class _ProxiedCIMDEntry:
+    doc: CIMDDocument
+    etag: str | None
+    last_modified: str | None
+    fresh_until: float
+    stale_until: float
+    fetched_at: float
+
+
+def _parse_proxy_cache_windows(
+    headers: Mapping[str, str], fetcher: CIMDFetcher, now: float
+) -> tuple[bool, str | None, str | None, float, float]:
+    """Derive fresh and stale-if-error windows for proxied CIMD responses."""
+    policy = fetcher._parse_cache_policy(headers, now)
+    if policy.no_store:
+        return True, None, None, 0.0, 0.0
+
+    cache_control = {k.lower(): v for k, v in headers.items()}.get("cache-control", "")
+    s_maxage: int | None = None
+    stale_if_error: int | None = None
+    for part in cache_control.split(","):
+        directive = part.strip().lower()
+        if directive.startswith("s-maxage="):
+            try:
+                s_maxage = max(0, int(directive.removeprefix("s-maxage=").strip()))
+            except ValueError:
+                pass
+        elif directive.startswith("stale-if-error="):
+            try:
+                stale_if_error = max(0, int(directive.removeprefix("stale-if-error=").strip()))
+            except ValueError:
+                pass
+
+    if policy.must_revalidate:
+        fresh_ttl = 0.0
+    else:
+        base_ttl = (
+            policy.freshness_lifetime
+            if policy.freshness_lifetime > 0
+            else (float(s_maxage) if s_maxage is not None else 300.0)
+        )
+        fresh_ttl = min(max(base_ttl, 300.0), 3600.0)
+
+    stale_ttl = min(float(stale_if_error), 86400.0) if stale_if_error is not None else max(fresh_ttl, 3600.0)
+    return False, policy.etag, policy.last_modified, now + fresh_ttl, now + max(fresh_ttl, stale_ttl)
+
+
 class OwnerGoogleProvider(GoogleProvider):
-    def __init__(self, *, allowed_email: str, allowed_subject: str | None, **kwargs: Any):
+    MAX_PROXIED_CIMD_CACHE_SIZE = 128
+
+    def __init__(
+        self,
+        *,
+        allowed_email: str,
+        allowed_subject: str | None,
+        cimd_proxy_url: str | None = None,
+        **kwargs: Any,
+    ):
         super().__init__(**kwargs)
         self.allowed_email = allowed_email.casefold()
         self.allowed_subject = allowed_subject
+        self._cimd_proxy_url = cimd_proxy_url
+        self._proxied_cimd_cache: dict[str, _ProxiedCIMDEntry] = {}
+        self._cimd_proxy_lock = Lock()
+
+    def _build_cimd_client(self, client_id_url: str, doc: CIMDDocument, fetched_at: float) -> ProxyDCRClient:
+        manager = self._cimd_manager
+        if manager is not None and doc.scope:
+            scope = manager.restrict_scope(doc.scope)
+        elif manager is not None:
+            scope = manager.default_scope
+        else:
+            scope = self._default_scope_str
+        return ProxyDCRClient(
+            client_id=client_id_url,
+            client_secret=None,
+            redirect_uris=None,
+            grant_types=doc.grant_types,
+            scope=scope,
+            token_endpoint_auth_method=doc.token_endpoint_auth_method,
+            allowed_redirect_uri_patterns=self._allowed_client_redirect_uris,
+            client_name=doc.client_name,
+            cimd_document=doc,
+            cimd_fetched_at=fetched_at,
+        )
+
+    def _store_proxied_cimd(self, client_id_url: str, entry: _ProxiedCIMDEntry) -> None:
+        self._proxied_cimd_cache[client_id_url] = entry
+        while len(self._proxied_cimd_cache) > self.MAX_PROXIED_CIMD_CACHE_SIZE:
+            del self._proxied_cimd_cache[next(iter(self._proxied_cimd_cache))]
+
+    async def _fetch_cimd_via_proxy(self, client_id_url: str) -> _ProxiedCIMDEntry | None:
+        if not self._cimd_proxy_url or self._cimd_manager is None:
+            return None
+
+        # Validate scheme, path, and DNS/IP blocklist locally before using the egress proxy.
+        try:
+            await validate_url(client_id_url, require_path=True)
+        except SSRFError as exc:
+            logger.warning("Blocked proxied CIMD fetch for %s: %s", client_id_url, exc)
+            return None
+
+        async with self._cimd_proxy_lock:
+            now = time.time()
+            cached = self._proxied_cimd_cache.get(client_id_url)
+            if cached is not None and now < cached.fresh_until:
+                return cached
+
+            request_headers: dict[str, str] = {"Accept": "application/json"}
+            if cached is not None:
+                if cached.etag:
+                    request_headers["If-None-Match"] = cached.etag
+                if cached.last_modified:
+                    request_headers["If-Modified-Since"] = cached.last_modified
+
+            fetcher = self._cimd_manager._fetcher
+            try:
+                async with asyncio.timeout(20.0):
+                    async with (
+                        httpx2.AsyncClient(
+                            proxy=self._cimd_proxy_url,
+                            timeout=httpx2.Timeout(10.0),
+                            follow_redirects=False,
+                            verify=True,
+                            trust_env=False,
+                        ) as client,
+                        client.stream("GET", client_id_url, headers=request_headers) as response,
+                    ):
+                        now = time.time()
+                        if response.status_code == 304 and cached is not None:
+                            no_store, etag, last_mod, fresh_until, stale_until = _parse_proxy_cache_windows(
+                                response.headers, fetcher, now
+                            )
+                            if no_store:
+                                self._proxied_cimd_cache.pop(client_id_url, None)
+                                return _ProxiedCIMDEntry(
+                                    doc=cached.doc,
+                                    etag=None,
+                                    last_modified=None,
+                                    fresh_until=0.0,
+                                    stale_until=0.0,
+                                    fetched_at=now,
+                                )
+                            refreshed = _ProxiedCIMDEntry(
+                                doc=cached.doc,
+                                etag=etag or cached.etag,
+                                last_modified=last_mod or cached.last_modified,
+                                fresh_until=fresh_until,
+                                stale_until=stale_until,
+                                fetched_at=now,
+                            )
+                            self._store_proxied_cimd(client_id_url, refreshed)
+                            return refreshed
+
+                        if response.status_code != 200:
+                            raise RuntimeError(f"HTTP {response.status_code}")
+
+                        content_length = response.headers.get("content-length")
+                        if content_length:
+                            try:
+                                if int(content_length) > fetcher.MAX_RESPONSE_SIZE:
+                                    raise CIMDValidationError(
+                                        f"Response too large: {content_length} bytes (max {fetcher.MAX_RESPONSE_SIZE})"
+                                    )
+                            except ValueError:
+                                pass
+
+                        chunks: list[bytes] = []
+                        total = 0
+                        async for chunk in response.aiter_bytes():
+                            total += len(chunk)
+                            if total > fetcher.MAX_RESPONSE_SIZE:
+                                raise CIMDValidationError(
+                                    f"Response too large: exceeded {fetcher.MAX_RESPONSE_SIZE} bytes"
+                                )
+                            chunks.append(chunk)
+
+                        data = json.loads(b"".join(chunks))
+                        doc = CIMDDocument.model_validate(data)
+                        if str(doc.client_id).rstrip("/") != client_id_url.rstrip("/"):
+                            raise CIMDValidationError(
+                                f"CIMD client_id mismatch: document says '{doc.client_id}' "
+                                f"but was fetched from '{client_id_url}'"
+                            )
+                        if doc.jwks_uri:
+                            await validate_url(str(doc.jwks_uri))
+
+                        no_store, etag, last_mod, fresh_until, stale_until = _parse_proxy_cache_windows(
+                            response.headers, fetcher, now
+                        )
+                        entry = _ProxiedCIMDEntry(
+                            doc=doc,
+                            etag=etag,
+                            last_modified=last_mod,
+                            fresh_until=fresh_until,
+                            stale_until=stale_until,
+                            fetched_at=now,
+                        )
+                        if not no_store:
+                            self._store_proxied_cimd(client_id_url, entry)
+                        else:
+                            self._proxied_cimd_cache.pop(client_id_url, None)
+                        logger.info(
+                            "Proxied CIMD document fetched and validated: %s (client_name=%s)",
+                            client_id_url,
+                            doc.client_name,
+                        )
+                        return entry
+            except (CIMDValidationError, SSRFError, json.JSONDecodeError, ValueError) as exc:
+                logger.warning("Proxied CIMD validation failed for %s: %s", client_id_url, exc)
+                return None
+            except Exception as exc:
+                err_now = time.time()
+                if cached is not None and err_now < cached.stale_until:
+                    logger.warning(
+                        "Proxied CIMD refresh failed for %s (%s); serving stale cached metadata",
+                        client_id_url,
+                        exc,
+                    )
+                    backed_off = _ProxiedCIMDEntry(
+                        doc=cached.doc,
+                        etag=cached.etag,
+                        last_modified=cached.last_modified,
+                        fresh_until=min(cached.stale_until, err_now + 30.0),
+                        stale_until=cached.stale_until,
+                        fetched_at=cached.fetched_at,
+                    )
+                    self._store_proxied_cimd(client_id_url, backed_off)
+                    return backed_off
+                logger.warning("Proxied CIMD fetch failed for %s: %s", client_id_url, exc)
+                return None
+
+    async def get_client(self, client_id: str):
+        if self._cimd_proxy_url and self._cimd_manager is not None and self._cimd_manager.is_cimd_client_id(client_id):
+            cached = self._proxied_cimd_cache.get(client_id)
+            if cached is not None and time.time() < cached.fresh_until:
+                return self._build_cimd_client(client_id, cached.doc, cached.fetched_at)
+
+        client = await super().get_client(client_id)
+        if client is not None:
+            self._proxied_cimd_cache.pop(client_id, None)
+            return client
+
+        if self._cimd_proxy_url and self._cimd_manager is not None and self._cimd_manager.is_cimd_client_id(client_id):
+            entry = await self._fetch_cimd_via_proxy(client_id)
+            if entry is not None:
+                return self._build_cimd_client(client_id, entry.doc, entry.fetched_at)
+
+        return None
 
     def allowed(self, identity: AccessToken | None) -> bool:
         if identity is None or not identity.subject:
@@ -249,6 +518,7 @@ def create_app():
     provider = OwnerGoogleProvider(
         allowed_email=settings.google_allowed_email,
         allowed_subject=settings.google_allowed_subject,
+        cimd_proxy_url=settings.cimd_proxy_url.get_secret_value() if settings.cimd_proxy_url else None,
         client_id=settings.google_client_id,
         client_secret=settings.google_client_secret.get_secret_value(),
         jwt_signing_key=settings.mcp_signing_key.get_secret_value(),

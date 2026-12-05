@@ -30,6 +30,9 @@ ChatGPT redirects to ChatGPT after FastMCP completes Google's callback. The Goog
    GOOGLE_ALLOWED_EMAIL=<owner's Google email>
    MCP_SIGNING_KEY=<output of openssl rand -hex 32, generated once>
    MEM0_LEGACY_USER=owner
+   # Optional: authenticated HTTP(S) proxy fallback used only for SSRF-validated
+   # CIMD metadata fetches when direct egress is geo-blocked (e.g. antigravity.google).
+   CIMD_PROXY_URL=http://<user>:<password>@xray-proxy:8080
    ```
 
    Leave `GOOGLE_ALLOWED_SUBJECT` absent unless you have the verified account ID. The gateway uses an encrypted FastMCP file store under `FASTMCP_HOME` on the `mem0-oauth-mcp-state` volume. Preserve that volume and the same signing key across restarts and compatible rollbacks. Back up the volume and its key securely. Run one worker with this store. [FastMCP OAuth proxy storage](https://gofastmcp.com/docs/servers/auth/oauth-proxy)

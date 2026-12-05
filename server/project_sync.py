@@ -9,10 +9,12 @@ from threading import Event
 from uuid import UUID, uuid4
 
 from db import SessionLocal, engine
+from errors import request_id_var
 from project_git import (
     GitLimits,
     GitSyncError,
     github_client,
+    log_git_event,
     read_snapshot,
     resolve_ref,
 )
@@ -107,25 +109,62 @@ def checkpoint(job_id: UUID, **values):
         job.updated_at = now()
 
 
-def finish_failed(db, job, error):
+def finish_failed(db, job, error, *, error_code: str | None = None):
     timestamp = now()
     job.status = "failed"
     job.error = error
     job.updated_at = timestamp
-    job.result = {"status": "failed", "error": error, "commit": job.commit_sha, "at": timestamp.isoformat()}
+    result = {"status": "failed", "error": error, "commit": job.commit_sha, "at": timestamp.isoformat()}
+    if error_code:
+        result["code"] = error_code
+    job.result = result
     db.get(Project, job.project_id).last_sync = job.result
 
 
-def record_failure(job_id: UUID, error: str, retryable: bool):
+def record_failure(
+    job_id: UUID,
+    error: str,
+    retryable: bool,
+    *,
+    error_code: str | None = None,
+    retry_after: int | None = None,
+    http_status: int | None = None,
+    endpoint: str | None = None,
+    github_request_id: str | None = None,
+    content_type: str | None = None,
+    exception_type: str | None = None,
+):
     with SessionLocal.begin() as db:
         job = db.get(GitSyncJob, job_id)
+        inputs = job.inputs or {}
         if retryable and job.attempts <= len(RETRY_DELAYS):
+            delay = max(RETRY_DELAYS[job.attempts - 1], min(retry_after or 0, 300))
             job.status = "retrying"
             job.error = error
             job.updated_at = now()
-            job.available_at = job.updated_at + timedelta(seconds=RETRY_DELAYS[job.attempts - 1])
+            job.available_at = job.updated_at + timedelta(seconds=delay)
+            retry_status = f"job_retry_scheduled (attempt {job.attempts}/{len(RETRY_DELAYS) + 1}, delay={delay}s)"
+            log_level = logging.WARNING
+            event = "git_sync_job_retrying"
         else:
-            finish_failed(db, job, error)
+            finish_failed(db, job, error, error_code=error_code)
+            retry_status = "retries_exhausted" if retryable else "non_retryable"
+            log_level = logging.ERROR
+            event = "git_sync_job_failed"
+        log_git_event(
+            log_level,
+            event,
+            http_status=http_status,
+            endpoint=endpoint,
+            github_request_id=github_request_id,
+            content_type=content_type,
+            repository=inputs.get("repository"),
+            branch=inputs.get("ref"),
+            job_id=str(job.id),
+            exception_type=exception_type,
+            retry_status=retry_status,
+            error_code=error_code,
+        )
 
 
 def publish(job_id: UUID, snapshot):
@@ -176,7 +215,7 @@ def run_job(job: GitSyncJob, guard):
         guard()
         checkpoint(job.id, phase=phase, progress={"completed": completed, "total": total})
 
-    with github_client(repository) as client:
+    with github_client(repository, branch=ref, job_id=str(job.id), guard=guard) as client:
         if commit is None:
             commit, tree = resolve_ref(client, ref)
             guard()
@@ -247,17 +286,44 @@ def worker_loop(stop: Event):
                 if job is None:
                     stop.wait(2)
                     continue
+                token = request_id_var.set(str(job.id)[:8])
                 try:
                     run_job(job, guard)
+                    log_git_event(
+                        logging.INFO,
+                        "git_sync_job_succeeded",
+                        repository=(job.inputs or {}).get("repository"),
+                        branch=(job.inputs or {}).get("ref"),
+                        job_id=str(job.id),
+                        retry_status="succeeded",
+                    )
                 except WorkerStopping:
                     return
                 except GitSyncError as error:
                     guard()
-                    record_failure(job.id, str(error), error.retryable)
+                    record_failure(
+                        job.id,
+                        str(error),
+                        error.retryable,
+                        error_code=error.code,
+                        retry_after=error.retry_after,
+                        http_status=error.http_status,
+                        endpoint=error.endpoint,
+                        github_request_id=error.github_request_id,
+                        content_type=error.content_type,
+                        exception_type=type(error).__name__,
+                    )
                 except Exception as error:
                     guard()
-                    logger.warning("Git sync %s interrupted (%s)", job.id, type(error).__name__)
-                    record_failure(job.id, "Mem0 or GitHub did not finish indexing.", retryable=True)
+                    record_failure(
+                        job.id,
+                        "Mem0 or GitHub did not finish indexing.",
+                        retryable=True,
+                        error_code="unexpected_sync_error",
+                        exception_type=type(error).__name__,
+                    )
+                finally:
+                    request_id_var.reset(token)
         except WorkerStopping:
             return
         finally:
